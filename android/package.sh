@@ -7,6 +7,10 @@ STAGE=$(mktemp -d)
 make -C "$BUILD" install DESTDIR="$STAGE" -j"$(nproc)" >/dev/null
 R="$OUT/winedroid-$ABI"; rm -rf "$R"; mkdir -p "$R"
 ( cd "$STAGE/usr/local" && tar cf - --exclude='*.a' --exclude=include --exclude=man "$ABI" share/wine ) | tar xf - -C "$R"
+# the loader is exec'd for every new Windows process, so it must be in the package
+mkdir -p "$R/$ABI/bin"
+for f in wine wine-preloader; do [ -f "$BUILD/loader/$f" ] && [ ! -e "$R/$ABI/bin/$f" -o -L "$R/$ABI/bin/$f" ] && cp "$BUILD/loader/$f" "$R/$ABI/bin/$f"; done
+chmod +x "$R/$ABI/bin/"* 2>/dev/null || true
 L="$R/$ABI/lib/wine"
 if [ "$ABI" = arm64-v8a ]; then U="$L/aarch64-unix"; W="$L/aarch64-windows"; else U="$L/x86_64-unix"; W="$L/x86_64-windows"; fi
 find "$R" -type f \( -name '*.dll' -o -name '*.exe' -o -name '*.drv' -o -name '*.sys' -o -name '*.so' -o -name '*.ocx' -o -name '*.cpl' -o -name '*.acm' \) \
