@@ -1,0 +1,148 @@
+name: Winedroid build
+
+# Winedroid = upstream GameNative/proton-wine + our patches (this repository).
+# Weekly (and on demand) the newest upstream tag is fetched, patched, built and released.
+on:
+  push:
+    branches: [main]
+  schedule: [{cron: '27 4 * * *'}]
+  workflow_dispatch:
+    inputs:
+      force: {description: 'Rebuild even if upstream tag did not change', type: boolean, default: false}
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  LLVM_MINGW_TAG: '20261117'
+  FREETYPE_TAG: 'VER-2-13-3'
+  UPSTREAM_REPO: https://github.com/GameNative/proton-wine
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.c.outputs.build }}
+      tag: ${{ steps.c.outputs.tag }}
+    steps:
+      - id: c
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(git ls-remote --tags --refs "$UPSTREAM_REPO" 'proton-*' | sed 's|.*refs/tags/||' | sort -V | tail -1)
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          BUILD=true
+          # the daily schedule only builds when this upstream tag has no release yet
+          if [ "${{ github.event_name }}" = schedule ] && gh release list --repo "$GITHUB_REPOSITORY" --limit 200 | grep -q "$TAG"; then BUILD=false; fi
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, x86_64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Upstream tag
+        run: echo "UPSTREAM_TAG=${{ needs.check.outputs.tag }}" >> "$GITHUB_ENV"
+
+      - name: Fetch upstream and apply our patches
+        run: |
+          git init "$RUNNER_TEMP/wine-src" && cd "$RUNNER_TEMP/wine-src"
+          git fetch --depth=1 "$UPSTREAM_REPO" "refs/tags/$UPSTREAM_TAG"
+          git checkout -q FETCH_HEAD
+          "$GITHUB_WORKSPACE/apply.sh" "$RUNNER_TEMP/wine-src"
+          echo "WINESRC=$RUNNER_TEMP/wine-src" >> "$GITHUB_ENV"
+
+      - name: Host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flex bison gettext cmake ninja-build xz-utils zip unzip libfreetype-dev
+
+      - name: Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28c
+
+      - name: llvm-mingw
+        run: |
+          curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/llvm-mingw-${LLVM_MINGW_TAG}-ucrt-ubuntu-22.04-x86_64.tar.xz" | tar xJ -C "$RUNNER_TEMP"
+          echo "MINGW=$(echo $RUNNER_TEMP/llvm-mingw-*/bin)" >> "$GITHUB_ENV"
+          echo "NDKBIN=${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
+
+      - name: Host wine tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/wine-host" && cd "$RUNNER_TEMP/wine-host"
+          "$WINESRC/configure" --disable-tests --without-mingw --enable-win64 --without-x --without-wayland
+          make -j"$(nproc)" __tooldeps__
+          # wrc/winebuild look for the NLS tables next to the host build
+          cp "$WINESRC"/nls/*.nls nls/
+          echo "TOOLS=$PWD" >> "$GITHUB_ENV"
+
+      - name: FreeType
+        run: |
+          git clone --depth 1 --branch "$FREETYPE_TAG" https://github.com/freetype/freetype "$RUNNER_TEMP/freetype-src"
+          ABI=${{ matrix.abi }} NDK="$NDKBIN" SRC="$RUNNER_TEMP/freetype-src" PREFIX="$RUNNER_TEMP/ft" "$WINESRC/android/freetype.sh"
+          echo "FT=$RUNNER_TEMP/ft" >> "$GITHUB_ENV"
+
+      # FEX lives in its own repository (project-youri/youri-FEX): upstream FEX + our patches, built and released automatically.
+      - name: FEX (arm64 only, from youri-FEX release)
+        if: matrix.abi == 'arm64-v8a'
+        run: |
+          mkdir -p "$RUNNER_TEMP/fex-out"
+          if curl -fsSL "https://github.com/project-youri/youri-FEX/releases/latest/download/fex-arm64.tar.xz" | tar xJ -C "$RUNNER_TEMP/fex-out"; then
+            echo "FEX_OUT=$RUNNER_TEMP/fex-out" >> "$GITHUB_ENV"
+          else
+            echo "::warning::no youri-FEX release yet; packaging without FEX"
+          fi
+
+      - name: Zink prebuilt (arm64 only)
+        if: matrix.abi == 'arm64-v8a'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/zink.zip" https://github.com/project-youri/youri-zink/releases/latest/download/zink-android-arm64.zip \
+            || curl -fsSL -o "$RUNNER_TEMP/zink.zip" https://raw.githubusercontent.com/project-youri/youri-zink/main/prebuilt/zink-android-arm64.zip
+          echo "ZINK_ZIP=$RUNNER_TEMP/zink.zip" >> "$GITHUB_ENV"
+
+      - name: Build Wine
+        run: |
+          ABI=${{ matrix.abi }} MINGW="$MINGW" NDK="$NDKBIN" TOOLS="$TOOLS" FREETYPE="$FT" OUT="$RUNNER_TEMP/wine-build" \
+            "$WINESRC/android/build-wine.sh"
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          ABI=${{ matrix.abi }} BUILD="$RUNNER_TEMP/wine-build" MINGW="$MINGW" NDK="$NDKBIN" OUT="$GITHUB_WORKSPACE/dist" \
+            FT="$FT" FEX_OUT="${FEX_OUT:-}" ZINK_ZIP="${ZINK_ZIP:-}" "$WINESRC/android/package.sh"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winedroid-${{ matrix.abi }}
+          path: dist/*.tar.xz
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          UP="${{ needs.check.outputs.tag }}"
+          gh release create "winedroid-${UP}-${GITHUB_RUN_NUMBER}" dist/*.tar.xz --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Winedroid on ${UP}" --notes "GameNative/proton-wine ${UP} + project-youri patches (build ${GITHUB_RUN_NUMBER})."
+      - name: Open issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh issue create --repo "$GITHUB_REPOSITORY" --title "Winedroid build failed on ${{ needs.check.outputs.tag }}" --body "A patch no longer applies or the build broke. See ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

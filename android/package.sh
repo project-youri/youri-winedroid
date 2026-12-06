@@ -1,0 +1,19 @@
+#!/bin/sh
+# Install a finished Wine build and pack it: stripped, without import libs/headers/man pages.
+#   ABI=arm64-v8a|x86_64  BUILD=<wine build dir>  MINGW=<llvm-mingw bin>  OUT=<dir>  [FEX_OUT=<fex.sh OUT>] [FT=<freetype prefix>] [ZINK_ZIP=<zip>]
+set -e
+: "${ABI:?}" "${BUILD:?}" "${MINGW:?}" "${OUT:?}"
+STAGE=$(mktemp -d)
+make -C "$BUILD" install DESTDIR="$STAGE" -j"$(nproc)" >/dev/null
+R="$OUT/winedroid-$ABI"; rm -rf "$R"; mkdir -p "$R"
+( cd "$STAGE/usr/local" && tar cf - --exclude='*.a' --exclude=include --exclude=man "$ABI" share/wine ) | tar xf - -C "$R"
+L="$R/$ABI/lib/wine"
+if [ "$ABI" = arm64-v8a ]; then U="$L/aarch64-unix"; W="$L/aarch64-windows"; else U="$L/x86_64-unix"; W="$L/x86_64-windows"; fi
+find "$R" -type f \( -name '*.dll' -o -name '*.exe' -o -name '*.drv' -o -name '*.sys' -o -name '*.so' -o -name '*.ocx' -o -name '*.cpl' -o -name '*.acm' \) \
+  | xargs -P8 -n20 "$MINGW/llvm-strip" --strip-debug 2>/dev/null || true
+[ -n "$FT" ] && cp "$FT/lib/libfreetype.so" "$U/"
+if [ -n "$FEX_OUT" ]; then cp "$FEX_OUT"/pe/*.dll "$W/"; cp "$FEX_OUT"/unix/*.so "$U/"; fi
+if [ -n "$ZINK_ZIP" ]; then mkdir -p "$R/zink" && unzip -qo "$ZINK_ZIP" -d "$R/zink"; fi
+( cd "$OUT" && tar cf - "winedroid-$ABI" | xz -T0 -6 > "winedroid-$ABI.tar.xz" )
+rm -rf "$STAGE"
+echo "$OUT/winedroid-$ABI.tar.xz"

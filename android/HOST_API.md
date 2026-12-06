@@ -1,0 +1,35 @@
+# Host API of wineandroid.drv
+
+`wineandroid.so` is loaded by Wine inside the host app's process, so the app calls
+these C functions directly (JNI → `dlsym`). All are in `wineandroid.so`.
+
+## Display
+- `void wine_android_set_surface(ANativeWindow *window, int refresh_hz)`
+  Give Wine the Surface to draw on (and the display refresh rate; 0 keeps the old
+  one). Call before the first window is created. `NULL` releases it.
+  Android allows one producer per window: only the first GL/Vulkan window shows.
+
+## Input (any thread, never blocks)
+- `void wine_android_input_touch(int action, int pointer_id, float x, float y)`
+  action: 0 DOWN, 1 UP, 2 MOVE, 3 CANCEL (map from `MotionEvent`). Coordinates in
+  Surface pixels. First finger = mouse + left button, second finger = right button.
+- `void wine_android_input_button(int button, int down, float x, float y)`
+  Physical mouse: button 0 left, 1 right, 2 middle.
+- `void wine_android_input_key(int android_keycode, int down)`
+  `AKEYCODE_*` values. Back is sent as Escape.
+- `void wine_android_input_scroll(float dx, float dy)`
+  In wheel notches (AXIS_HSCROLL / AXIS_VSCROLL).
+
+## Gamepad (in `winebus.so`, not `wineandroid.so`)
+Each controller appears to Windows as an Xbox 360 pad (XInput + DirectInput). Never blocks.
+- `void wine_android_gamepad_connect(int id, const char *name)` id 0..7.
+- `void wine_android_gamepad_disconnect(int id)`
+- `void wine_android_gamepad_state(int id, unsigned buttons, int lx, int ly, int rx, int ry, int lt, int rt)`
+  Sticks -32768..32767 with Y **down-positive** (Android `AXIS_Y`/`AXIS_RZ` scaled as is),
+  triggers 0..32767. Button bits: A0 B1 X2 Y3 LB4 RB5 BACK6 START7 LSTICK8 RSTICK9
+  DPAD_UP10 DPAD_RIGHT11 DPAD_DOWN12 DPAD_LEFT13 GUIDE16. Send a full state on every change.
+- `void wine_android_gamepad_set_rumble_callback(void (*cb)(int id, unsigned low, unsigned high, unsigned ms))`
+  Called (from a Wine thread) when a game rumbles; map to `VibrationEffect`/`InputDevice.getVibrator`.
+  `low=high=0` means stop.
+
+Not done yet: text input (IME), multi-touch as real touch.

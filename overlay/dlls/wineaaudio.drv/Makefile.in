@@ -1,0 +1,7 @@
+MODULE    = wineaaudio.drv
+UNIXLIB   = wineaaudio.so
+IMPORTS   = uuid ole32 advapi32
+UNIX_LIBS = -laaudio $(PTHREAD_LIBS) -lm
+
+SOURCES = \
+	aaudio.c

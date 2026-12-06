@@ -1,0 +1,14 @@
+MODULE    = wineandroid.drv
+UNIXLIB   = wineandroid.so
+UNIX_LIBS = -lwin32u $(PTHREAD_LIBS) -lm -landroid
+IMPORTS   = user32 win32u
+
+SOURCES = \
+	androiddrv_main.c \
+	display.c \
+	dllmain.c \
+	input.c \
+	opengl.c \
+	vulkan.c \
+	window.c \
+	version.rc

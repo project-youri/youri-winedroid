@@ -1,0 +1,34 @@
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+index 03346f5..46def0c 100644
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -1433,17 +1433,25 @@ static const struct opengl_driver_funcs egldrv_funcs =
+ static BOOL egl_init( const struct opengl_driver_funcs **driver_funcs )
+ {
+     struct opengl_funcs *funcs = &display_funcs;
+-    const char *extensions, *env;
+-
++    const char *extensions, *env, *egl_name = SONAME_LIBEGL;
++
++#ifdef __ANDROID__
++    /* Android has no GLX/X11 fallback: EGL is the only path and is always on.
++     * The EGL library to load can be overridden (WINE_EGL_LIBRARY), because
++     * desktop OpenGL on Android needs a bundled implementation (e.g. Zink)
++     * and not the system GLES-only libEGL. */
++    if ((env = getenv( "WINE_EGL_LIBRARY" )) && *env) egl_name = env;
++#else
+     if (!(env = getenv( "WINE_USE_EGL" )) || !atoi( env ))
+     {
+         WARN( "EGL support is disabled.\n" );
+         return FALSE;
+     }
++#endif
+ 
+-    if (!(funcs->egl_handle = dlopen( SONAME_LIBEGL, RTLD_NOW | RTLD_GLOBAL )))
++    if (!(funcs->egl_handle = dlopen( egl_name, RTLD_NOW | RTLD_GLOBAL )))
+     {
+-        ERR( "Failed to load %s: %s\n", SONAME_LIBEGL, dlerror() );
++        ERR( "Failed to load %s: %s\n", egl_name, dlerror() );
+         return FALSE;
+     }
+ 

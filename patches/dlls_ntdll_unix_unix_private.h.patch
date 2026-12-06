@@ -1,0 +1,12 @@
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 2f649ca..0f2ce3c 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -21,6 +21,7 @@
+ #ifndef __NTDLL_UNIX_PRIVATE_H
+ #define __NTDLL_UNIX_PRIVATE_H
+ 
++#include <strings.h>
+ #include <pthread.h>
+ #include <signal.h>
+ #include "unixlib.h"

@@ -1,0 +1,22 @@
+diff --git a/dlls/winebus.sys/Makefile.in b/dlls/winebus.sys/Makefile.in
+index db32fae..a0ab49c 100644
+--- a/dlls/winebus.sys/Makefile.in
++++ b/dlls/winebus.sys/Makefile.in
+@@ -1,15 +1,12 @@
+ MODULE    = winebus.sys
+ UNIXLIB   = winebus.so
+ IMPORTS   = ntoskrnl hidparse
+-UNIX_LIBS    = $(IOKIT_LIBS) $(UDEV_LIBS) $(PTHREAD_LIBS) $(INOTIFY_LIBS)
+-UNIX_CFLAGS  = $(UDEV_CFLAGS) $(SDL2_CFLAGS)
++UNIX_LIBS    = $(PTHREAD_LIBS)
+ 
+ EXTRADLLFLAGS = -Wl,--subsystem,native
+ 
+ SOURCES = \
+-	bus_iohid.c \
+-	bus_sdl.c \
+-	bus_udev.c \
++	bus_android.c \
+ 	hid.c \
+ 	main.c \
+ 	unixlib.c \
