@@ -1,14 +1,14 @@
 name: Winedroid build
 
-# Winedroid = upstream GameNative/proton-wine + our patches (this repository).
-# Weekly (and on demand) the newest upstream tag is fetched, patched, built and released.
+# This repository is a full Wine source tree (GameNative/proton-wine + our changes).
+# Pull requests build only; every push to main also publishes a release.
+# sync.yml opens the pull requests that bring in new upstream tags.
 on:
   push:
     branches: [main]
-  schedule: [{cron: '27 4 * * *'}]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      force: {description: 'Rebuild even if upstream tag did not change', type: boolean, default: false}
 
 permissions:
   contents: write
@@ -17,29 +17,9 @@ permissions:
 env:
   LLVM_MINGW_TAG: '20261117'
   FREETYPE_TAG: 'VER-2-13-3'
-  UPSTREAM_REPO: https://github.com/GameNative/proton-wine
 
 jobs:
-  check:
-    runs-on: ubuntu-24.04
-    outputs:
-      build: ${{ steps.c.outputs.build }}
-      tag: ${{ steps.c.outputs.tag }}
-    steps:
-      - id: c
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG=$(git ls-remote --tags --refs "$UPSTREAM_REPO" 'proton-*' | sed 's|.*refs/tags/||' | sort -V | tail -1)
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          BUILD=true
-          # the daily schedule only builds when this upstream tag has no release yet
-          if [ "${{ github.event_name }}" = schedule ] && gh release list --repo "$GITHUB_REPOSITORY" --limit 200 | grep -q "$TAG"; then BUILD=false; fi
-          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
-
   build:
-    needs: check
-    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -48,16 +28,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Upstream tag
-        run: echo "UPSTREAM_TAG=${{ needs.check.outputs.tag }}" >> "$GITHUB_ENV"
-
-      - name: Fetch upstream and apply our patches
-        run: |
-          git init "$RUNNER_TEMP/wine-src" && cd "$RUNNER_TEMP/wine-src"
-          git fetch --depth=1 "$UPSTREAM_REPO" "refs/tags/$UPSTREAM_TAG"
-          git checkout -q FETCH_HEAD
-          "$GITHUB_WORKSPACE/apply.sh" "$RUNNER_TEMP/wine-src"
-          echo "WINESRC=$RUNNER_TEMP/wine-src" >> "$GITHUB_ENV"
+      - name: Source tree
+        run: echo "WINESRC=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
 
       - name: Host packages
         run: |
@@ -127,9 +99,11 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [check, build]
+    if: github.event_name == 'push'
+    needs: build
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -138,11 +112,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          UP="${{ needs.check.outputs.tag }}"
+          UP=$(cat UPSTREAM)
           gh release create "winedroid-${UP}-${GITHUB_RUN_NUMBER}" dist/*.tar.xz --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Winedroid on ${UP}" --notes "GameNative/proton-wine ${UP} + project-youri patches (build ${GITHUB_RUN_NUMBER})."
-      - name: Open issue on failure
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh issue create --repo "$GITHUB_REPOSITORY" --title "Winedroid build failed on ${{ needs.check.outputs.tag }}" --body "A patch no longer applies or the build broke. See ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            --title "Winedroid on ${UP}" --notes "GameNative/proton-wine ${UP} + project-youri changes (build ${GITHUB_RUN_NUMBER})."

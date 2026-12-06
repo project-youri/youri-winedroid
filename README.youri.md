@@ -1,0 +1,11 @@
+# youri-winedroid
+Winedroid: Android-native (Bionic only — no glibc, no X11) Wine 11 for running Windows apps and games, delivered as embeddable libraries.
+
+This is a full source tree: [GameNative/proton-wine](https://github.com/GameNative/proton-wine) plus our changes
+(`dlls/wineandroid.drv`, `dlls/wineaaudio.drv`, `dlls/winebus.sys/bus_android.c`, small edits in ntdll/win32u/mmdevapi/winebus, `android/` build scripts; X11/Pulse/ALSA/Wayland/mac/Steam client removed).
+Host API for the app: `android/HOST_API.md`. `UPSTREAM` is the upstream tag the tree is currently based on.
+
+## Automatic updates
+- `sync.yml` (daily): when GameNative publishes a newer tag, it applies the upstream changes onto this tree (3-way, so our changes are kept) on branch `sync/<tag>` and opens a pull request. Conflicts are left as markers and the PR is a draft.
+- `winedroid.yml`: builds arm64-v8a and x86_64 on pull requests and on pushes to main; a push to main publishes a Release (`winedroid-<tag>-<n>`).
+- FEX, DXVK and Zink come from their own repositories (youri-FEX, yuri-dxvk, youri-zink), which track their upstreams the same way.

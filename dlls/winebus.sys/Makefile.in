@@ -1,0 +1,13 @@
+MODULE    = winebus.sys
+UNIXLIB   = winebus.so
+IMPORTS   = ntoskrnl hidparse
+UNIX_LIBS    = $(PTHREAD_LIBS)
+
+EXTRADLLFLAGS = -Wl,--subsystem,native
+
+SOURCES = \
+	bus_android.c \
+	hid.c \
+	main.c \
+	unixlib.c \
+	winebus.rc

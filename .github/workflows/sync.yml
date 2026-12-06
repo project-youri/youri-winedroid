@@ -1,0 +1,85 @@
+name: Sync upstream (GameNative/proton-wine)
+
+# Takes the changes between the upstream tag we are based on and the newest upstream tag,
+# applies them onto OUR tree (3-way, so our own changes are kept) and opens a pull request.
+# Conflicts are left as markers and the PR is a draft. Merging the PR publishes a new release.
+on:
+  schedule: [{cron: '17 4 * * *'}]
+  workflow_dispatch:
+    inputs:
+      force: {description: 'Run even if the upstream tag did not change', type: boolean, default: false}
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+
+env:
+  UPSTREAM_REPO: https://github.com/GameNative/proton-wine
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find newest upstream tag
+        id: up
+        run: |
+          NEW=$(git ls-remote --tags --refs "$UPSTREAM_REPO" 'proton-*' | sed 's|.*refs/tags/||' | sort -V | tail -1)
+          OLD=$(cat UPSTREAM)
+          echo "new=$NEW" >> "$GITHUB_OUTPUT"; echo "old=$OLD" >> "$GITHUB_OUTPUT"
+          if [ "$NEW" != "$OLD" ] || [ "${{ inputs.force }}" = "true" ]; then
+            if git ls-remote --exit-code --heads origin "sync/$NEW" >/dev/null 2>&1; then echo "PR branch exists already"; else echo "go=true" >> "$GITHUB_OUTPUT"; fi
+          fi
+
+      - name: Host packages
+        if: steps.up.outputs.go == 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends autoconf python3 perl
+
+      - name: Apply upstream changes onto our tree
+        if: steps.up.outputs.go == 'true'
+        id: apply
+        run: |
+          OLD=${{ steps.up.outputs.old }}; NEW=${{ steps.up.outputs.new }}
+          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "sync/$NEW"
+          git fetch -q --depth=1 "$UPSTREAM_REPO" "refs/tags/$OLD:refs/tags/up-old"
+          git fetch -q --depth=1 "$UPSTREAM_REPO" "refs/tags/$NEW:refs/tags/up-new"
+          EXCL=$(sed 's|.*|:(exclude)&|' .youri/sync-exclude.txt)
+          # tests are not built (--disable-tests): keep the diff small
+          git diff --binary --no-renames up-old up-new -- . $EXCL ':(exclude,glob)**/tests/**' > "$RUNNER_TEMP/up.diff"
+          wc -l "$RUNNER_TEMP/up.diff"
+          # files we deleted but upstream still touches are already excluded; a file we never had cannot be patched
+          if git apply --3way --whitespace=nowarn "$RUNNER_TEMP/up.diff" 2> "$RUNNER_TEMP/apply.log"; then echo "conflict=false" >> "$GITHUB_OUTPUT"
+          else echo "conflict=true" >> "$GITHUB_OUTPUT"; fi
+          tail -40 "$RUNNER_TEMP/apply.log"
+          echo "$NEW" > UPSTREAM
+          if [ "$(git diff --name-only --diff-filter=U | wc -l)" = 0 ]; then
+            autoconf && autoheader
+            (cd dlls/winevulkan && python3 ./make_vulkan -x "$PWD/vk.xml" -X "$PWD/video.xml") || true
+            perl tools/make_requests >/dev/null 2>&1 || true
+          fi
+          git add -A
+          git commit -q -m "Sync upstream $OLD -> $NEW" || true
+          git push origin "sync/$NEW"
+
+      - name: Open pull request and start the build
+        if: steps.up.outputs.go == 'true'
+        run: |
+          NEW=${{ steps.up.outputs.new }}; OLD=${{ steps.up.outputs.old }}
+          if [ "${{ steps.apply.outputs.conflict }}" = true ]; then
+            BODY="Upstream $OLD -> $NEW applied with **conflicts** (markers left in the files; see the Sync run log). Resolve them in this branch, then merge."; DRAFT=--draft
+            FILES=$(git diff --name-only --diff-filter=U | head -50 | sed 's/^/- /')
+            BODY="$BODY
+
+          $FILES"
+          else
+            BODY="Upstream $OLD -> $NEW applied cleanly onto our tree. The Winedroid build runs on this branch; merge when it is green to publish a release."; DRAFT=""
+          fi
+          gh pr create --base "${{ github.event.repository.default_branch }}" --head "sync/$NEW" --title "Sync upstream $NEW" --body "$BODY" $DRAFT
+          # PRs opened with GITHUB_TOKEN do not trigger workflows, so start the build explicitly
+          gh workflow run winedroid.yml --ref "sync/$NEW" || true

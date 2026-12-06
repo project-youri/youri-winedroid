@@ -1,3 +1,0 @@
-dlls/winebus.sys/bus_iohid.c
-dlls/winebus.sys/bus_sdl.c
-dlls/winebus.sys/bus_udev.c
