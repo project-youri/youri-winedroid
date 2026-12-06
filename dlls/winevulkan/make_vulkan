@@ -133,9 +133,16 @@ UNEXPOSED_EXTENSIONS = {
     "VK_KHR_external_memory_fd",
     "VK_EXT_external_memory_metal",
     "VK_KHR_external_semaphore_fd",
+    "VK_KHR_android_surface",
     "VK_KHR_wayland_surface",
     "VK_KHR_xlib_surface",
     "VK_MVK_macos_surface",
+}
+
+# Single extensions of an otherwise skipped platform that the Android driver needs
+# (the surface on the ANativeWindow). The other Android extensions stay out.
+PLATFORM_EXCEPTIONS = {
+    "VK_KHR_android_surface",
 }
 
 UNEXPOSED_PLATFORMS = {
@@ -3276,7 +3283,8 @@ class VkRegistry(object):
                     self._process_require_enum(enum_elem, ext, only_aliased=True)
 
             platform = ext.attrib.get("platform")
-            if platform and platform != "win32" and platform not in UNEXPOSED_PLATFORMS:
+            if platform and platform != "win32" and platform not in UNEXPOSED_PLATFORMS \
+                    and ext_name not in PLATFORM_EXCEPTIONS:
                 LOGGER.debug("Skipping extensions {0} for platform {1}".format(ext_name, platform))
                 skipped_exts.append(ext_name)
                 return
