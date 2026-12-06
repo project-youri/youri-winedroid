@@ -11,6 +11,8 @@ while read -r f; do [ -n "$f" ] && rm -f "$f"; done < "$HERE/delete-files.txt"
 # 2. patches to files that stay
 for p in "$HERE"/patches/*.patch; do
   [ -s "$p" ] || continue
+  # already contained upstream (they fixed it themselves): nothing to do
+  if git apply --reverse --check --whitespace=nowarn "$p" 2>/dev/null; then echo "already upstream: $p"; continue; fi
   git apply --3way --whitespace=nowarn "$p" 2>/dev/null || git apply --whitespace=nowarn "$p" || { echo "patch failed: $p" >&2; exit 1; }
 done
 # 3. files that are entirely ours (Android drivers, gamepad bus, build scripts)
