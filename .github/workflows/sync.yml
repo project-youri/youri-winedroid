@@ -62,6 +62,7 @@ jobs:
             autoconf && autoheader
             (cd dlls/winevulkan && python3 ./make_vulkan -x "$PWD/vk.xml" -X "$PWD/video.xml") || true
             perl tools/make_requests >/dev/null 2>&1 || true
+            perl tools/make_specfiles >/dev/null 2>&1 || true
           fi
           git add -A
           git commit -q -m "Sync upstream $OLD -> $NEW" || true
