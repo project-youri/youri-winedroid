@@ -1,14 +1,15 @@
 name: Winedroid build
 
 # This repository is a full Wine source tree (GameNative/proton-wine + our changes).
-# Pull requests build only; every push to main also publishes a release.
-# sync.yml opens the pull requests that bring in new upstream tags.
+# It does NOT build on every push. It builds only when:
+#   1. you press "Run workflow" (on main: builds and publishes a release; on another branch: build only),
+#   2. a sync PR is merged (sync.yml bumps UPSTREAM, so the push touches UPSTREAM) -> build + release,
+#   3. sync.yml dispatches it on its sync/<tag> branch to test a new upstream (build only).
 on:
+  workflow_dispatch:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
+    paths: [UPSTREAM]
 
 permissions:
   contents: write
@@ -99,7 +100,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.event_name == 'push'
+    if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
     steps:

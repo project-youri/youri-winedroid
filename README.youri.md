@@ -7,5 +7,5 @@ Host API for the app: `android/HOST_API.md`. `UPSTREAM` is the upstream tag the 
 
 ## Automatic updates
 - `sync.yml` (daily): when GameNative publishes a newer tag, it applies the upstream changes onto this tree (3-way, so our changes are kept) on branch `sync/<tag>` and opens a pull request. Conflicts are left as markers and the PR is a draft.
-- `winedroid.yml`: builds arm64-v8a and x86_64 on pull requests and on pushes to main; a push to main publishes a Release (`winedroid-<tag>-<n>`).
+- `winedroid.yml`: builds arm64-v8a and x86_64 only when you press "Run workflow" (on main it also publishes a Release `winedroid-<tag>-<n>`), or automatically when a sync PR is merged (UPSTREAM changes). Ordinary pushes build nothing.
 - FEX, DXVK and Zink come from their own repositories (youri-FEX, yuri-dxvk, youri-zink), which track their upstreams the same way.
