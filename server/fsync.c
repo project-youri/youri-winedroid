@@ -57,8 +57,11 @@ int do_fsync_cached = -1;
 int fsync_check_support(void)
 {
 #ifdef __linux__
+    /* Do not probe unless fsync was asked for: Android's seccomp filter kills the process (SIGSYS) on
+     * futex_waitv instead of returning ENOSYS (it is in no Android allow list, 12 -> main). */
+    if (!getenv( "WINEFSYNC" ) || !atoi( getenv( "WINEFSYNC" ) )) return 0;
     syscall( __NR_futex_waitv, 0, 0, 0, 0, 0 );
-    return getenv( "WINEFSYNC" ) && atoi(getenv( "WINEFSYNC" )) && errno != ENOSYS && errno != EPERM;
+    return errno != ENOSYS && errno != EPERM;
 #else
     return 0;
 #endif
