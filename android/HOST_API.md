@@ -33,3 +33,10 @@ Each controller appears to Windows as an Xbox 360 pad (XInput + DirectInput). Ne
   `low=high=0` means stop.
 
 Not done yet: text input (IME), multi-touch as real touch.
+
+## Required environment before `__wine_main`
+
+`WINELOADERNOEXEC=1` is mandatory when the host runs Wine in-process. Without it `__wine_main`
+re-execs `bin/wine-preloader` (check_command_line -> reexec_loader) and the exec replaces the
+whole app process: other threads die (their pthread_create fails with EAGAIN) and the app just
+disappears without a message. Wine child processes set it themselves.
