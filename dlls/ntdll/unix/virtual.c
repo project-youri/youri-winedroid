@@ -415,6 +415,11 @@ static void kernel_writewatch_init(void)
 {
     struct uffdio_api uffdio_api;
 
+#ifdef __ANDROID__
+    /* the app seccomp filter KILLS the process (SIGSYS) on syscalls it does not allow,
+     * instead of returning ENOSYS: never probe userfaultfd, use the mprotect write watches */
+    return;
+#endif
     uffd_fd = syscall( __NR_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY );
     if (uffd_fd == -1) return;
 

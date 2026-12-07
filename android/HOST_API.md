@@ -40,3 +40,11 @@ Not done yet: text input (IME), multi-touch as real touch.
 re-execs `bin/wine-preloader` (check_command_line -> reexec_loader) and the exec replaces the
 whole app process: other threads die (their pthread_create fails with EAGAIN) and the app just
 disappears without a message. Wine child processes set it themselves.
+
+## Android seccomp: a disallowed syscall KILLS the process
+
+Android's app seccomp filter does not return ENOSYS for syscalls it does not list; it raises
+SIGSYS and the whole process dies ("Fatal signal 31 (SIGSYS), SYS_SECCOMP"). So Wine must never
+*probe* syscalls the filter may lack (observed on Android 12: `userfaultfd`; `futex_waitv` is also
+not in the Android 12 list). `userfaultfd` write-watch probing is disabled under `__ANDROID__`.
+Do not set `WINEFSYNC` on devices below Android 13 until it is tested.
