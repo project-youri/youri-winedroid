@@ -143,5 +143,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           UP=$(cat UPSTREAM)
-          gh release create "winedroid-${UP}-${GITHUB_RUN_NUMBER}" dist/*.tar.xz --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" \
+          # target = the branch, not a SHA: GITHUB_TOKEN gets "403 Resource not accessible" when a tag is created on a
+          # commit that is older than the branch tip and differs from it in .github/workflows (seen in practice)
+          gh release create "winedroid-${UP}-${GITHUB_RUN_NUMBER}" dist/*.tar.xz --repo "$GITHUB_REPOSITORY" --target "${{ github.event.repository.default_branch }}" \
             --title "Winedroid on ${UP}" --notes "GameNative/proton-wine ${UP} + project-youri changes (build ${GITHUB_RUN_NUMBER})."

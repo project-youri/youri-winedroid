@@ -1,0 +1,30 @@
+name: Publish release from a finished build
+
+# Use when a build was green but its release step failed (or was skipped): publishes the artifacts of that run.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id: {description: 'ID of the finished "Winedroid build" run (the number in its URL)', required: true}
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        run: |
+          UP=$(cat UPSTREAM)
+          gh release create "winedroid-${UP}-${GITHUB_RUN_NUMBER}" dist/*.tar.xz --repo "$GITHUB_REPOSITORY" --target "${{ github.event.repository.default_branch }}" \
+            --title "Winedroid on ${UP}" --notes "GameNative/proton-wine ${UP} + project-youri changes (from build run ${{ inputs.run_id }})."
