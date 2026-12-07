@@ -18,6 +18,17 @@ case "$ABI" in
 esac
 # MINGW = llvm-mingw bin dir (PE cross compiler); the NDK clang crashes on some PE builds.
 export PATH="${MINGW:+$MINGW:}$NDK:$PATH"
+# ccache "masquerade": symlinks named like the compilers, first in PATH, so every compile (unix side
+# with the NDK clang AND the PE side with llvm-mingw) is cached without touching configure.
+if command -v ccache >/dev/null 2>&1; then
+  CCBIN=$(mktemp -d); CCACHE=$(command -v ccache)
+  for n in ${TRIPLE}${API}-clang ${TRIPLE}${API}-clang++ \
+           aarch64-w64-mingw32-clang arm64ec-w64-mingw32-clang i686-w64-mingw32-clang x86_64-w64-mingw32-clang \
+           aarch64-w64-mingw32-gcc arm64ec-w64-mingw32-gcc i686-w64-mingw32-gcc x86_64-w64-mingw32-gcc; do
+    command -v "$n" >/dev/null 2>&1 && ln -s "$CCACHE" "$CCBIN/$n"
+  done
+  export PATH="$CCBIN:$PATH"; echo "ccache enabled: $(ls "$CCBIN" | wc -l) compilers wrapped"
+fi
 mkdir -p "$OUT" && cd "$OUT"
 # FREETYPE = prefix with include/freetype2 and lib/libfreetype.so built for this ABI (see android/freetype.sh);
 # Wine dlopens libfreetype.so at run time, so ship it next to the other libs.
@@ -30,3 +41,4 @@ else FT=--without-freetype; fi
   --without-x --without-wayland $FT --with-mingw $EXTRA \
   host_alias=$TRIPLE CC=${TRIPLE}${API}-clang CXX=${TRIPLE}${API}-clang++
 make -j"$(nproc)" "$@"
+[ -n "$CCBIN" ] && ccache -s || true

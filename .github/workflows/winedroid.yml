@@ -36,7 +36,7 @@ jobs:
       - name: Host packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flex bison gettext cmake ninja-build xz-utils zip unzip libfreetype-dev
+          sudo apt-get install -y --no-install-recommends flex bison gettext cmake ninja-build xz-utils zip unzip libfreetype-dev ccache
 
       - name: Android NDK
         id: ndk
@@ -83,10 +83,32 @@ jobs:
             || curl -fsSL -o "$RUNNER_TEMP/zink.zip" https://raw.githubusercontent.com/project-youri/youri-zink/main/prebuilt/zink-android-arm64.zip
           echo "ZINK_ZIP=$RUNNER_TEMP/zink.zip" >> "$GITHUB_ENV"
 
+      # Compile cache: the next build only recompiles what changed (18 min -> a few minutes).
+      - name: ccache restore
+        id: cc
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ matrix.abi }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.abi }}-
+
       - name: Build Wine
+        env:
+          CCACHE_MAXSIZE: 1500M
+          CCACHE_COMPRESS: '1'
+          CCACHE_COMPILERCHECK: content   # toolchains are re-downloaded every run (new mtimes)
+          CCACHE_BASEDIR: ${{ github.workspace }}
         run: |
+          export CCACHE_DIR="$HOME/.ccache"
           ABI=${{ matrix.abi }} MINGW="$MINGW" NDK="$NDKBIN" TOOLS="$TOOLS" FREETYPE="$FT" OUT="$RUNNER_TEMP/wine-build" \
             "$WINESRC/android/build-wine.sh"
+
+      - name: ccache save
+        if: always() && steps.cc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ matrix.abi }}-${{ github.sha }}
 
       - name: Package
         run: |
