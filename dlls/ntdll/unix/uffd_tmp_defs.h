@@ -3,8 +3,10 @@
 
 #define UFFD_USER_MODE_ONLY 1
 
-#ifdef __x86_64__
+#if defined(__x86_64__)
 #define __NR_userfaultfd 323
+#elif defined(__aarch64__)
+#define __NR_userfaultfd 282  /* asm-generic; 374 is the i386 number: blocked by the Android seccomp filter -> SIGSYS */
 #else
 #define __NR_userfaultfd 374
 #endif

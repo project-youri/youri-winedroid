@@ -45,6 +45,7 @@ disappears without a message. Wine child processes set it themselves.
 
 Android's app seccomp filter does not return ENOSYS for syscalls it does not list; it raises
 SIGSYS and the whole process dies ("Fatal signal 31 (SIGSYS), SYS_SECCOMP"). So Wine must never
-*probe* syscalls the filter may lack (observed on Android 12: `userfaultfd`; `futex_waitv` is also
-not in the Android 12 list). `userfaultfd` write-watch probing is disabled under `__ANDROID__`.
+*probe* syscalls the filter may lack (the crash seen was a WRONG syscall number: `uffd_tmp_defs.h` had the i386 number 374 for arm64;
+arm64 `userfaultfd` is 282, which is allowed on Android 12..main). `futex_waitv` is NOT in any
+Android allow list (checked bionic SECCOMP_ALLOWLIST_COMMON.TXT, 12 -> main).
 Do not set `WINEFSYNC` on devices below Android 13 until it is tested.
