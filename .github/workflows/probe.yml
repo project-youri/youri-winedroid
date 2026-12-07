@@ -1,0 +1,12 @@
+name: Probe token (temporary)
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    env: {GH_TOKEN: '${{ github.token }}'}
+    steps:
+      - run: |
+          gh api -i -X POST repos/$GITHUB_REPOSITORY/releases -f tag_name=probe-tmp -f target_commitish=main -f name=probe -F draft=true 2>&1 | head -30 || true
+          echo ---- ; gh api -i repos/$GITHUB_REPOSITORY/rulesets 2>&1 | head -12 || true
