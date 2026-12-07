@@ -7,6 +7,14 @@ jobs:
     runs-on: ubuntu-24.04
     env: {GH_TOKEN: '${{ github.token }}'}
     steps:
+      - uses: actions/checkout@v4
       - run: |
-          gh api -i -X POST repos/$GITHUB_REPOSITORY/releases -f tag_name=probe-tmp -f target_commitish=main -f name=probe -F draft=true 2>&1 | head -30 || true
-          echo ---- ; gh api -i repos/$GITHUB_REPOSITORY/rulesets 2>&1 | head -12 || true
+          set +e
+          echo "files:"; echo hi > a.txt
+          echo "== A: real tag name, target 4cd4bd7 (the failing commit)"
+          gh release create winedroid-probe-a a.txt --repo "$GITHUB_REPOSITORY" --target 4cd4bd7 --title probe --notes x 2>&1 | tail -3
+          echo "== B: real tag name, target HEAD"
+          gh release create winedroid-probe-b a.txt --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" --title probe --notes x 2>&1 | tail -3
+          echo "== C: proton-style tag, target 4cd4bd7"
+          gh release create winedroid-proton-11.0-3-20261203-10 --repo "$GITHUB_REPOSITORY" --target 4cd4bd7 --title probe --notes x --draft 2>&1 | tail -3
+          for t in winedroid-probe-a winedroid-probe-b winedroid-proton-11.0-3-20261203-10 probe-tmp; do gh release delete "$t" --repo "$GITHUB_REPOSITORY" --cleanup-tag -y 2>&1 | tail -1; done
