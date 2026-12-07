@@ -49,3 +49,16 @@ SIGSYS and the whole process dies ("Fatal signal 31 (SIGSYS), SYS_SECCOMP"). So 
 arm64 `userfaultfd` is 282, which is allowed on Android 12..main). `futex_waitv` is NOT in any
 Android allow list (checked bionic SECCOMP_ALLOWLIST_COMMON.TXT, 12 -> main).
 Do not set `WINEFSYNC` on devices below Android 13 until it is tested.
+
+## Components (each one has its own repository, release and update cycle)
+
+The Winedroid release contains **only Wine** (`winedroid-<abi>.tar.xz`). The host installs the rest itself:
+
+| Component | Release asset | Install |
+|---|---|---|
+| Winedroid | `youri-winedroid` → `winedroid-<abi>.tar.xz` | extract to `files/winedroid-<abi>/` |
+| FEX (arm64 only, x86 apps) | `youri-FEX` → `fex-arm64.tar.xz` (`pe/*.dll`, `unix/*.so`) | `pe/*.dll` → `<root>/lib/wine/aarch64-windows/`, `unix/*.so` → `<root>/lib/wine/aarch64-unix/` |
+| Zink (OpenGL on Vulkan) | `youri-zink` → `zink-android-arm64.zip` | extract to `files/components/zink/` (keep out of the Wine tree) |
+| DXVK (Direct3D 8-11) | `yuri-dxvk` → `dxvk-android.tar.xz` | copy the DLLs into the prefix `system32`/`syswow64` when the prefix is created |
+
+`<root>` = `files/winedroid-<abi>/<abi>`. Updating one component never requires touching the others.

@@ -65,24 +65,6 @@ jobs:
           ABI=${{ matrix.abi }} NDK="$NDKBIN" SRC="$RUNNER_TEMP/freetype-src" PREFIX="$RUNNER_TEMP/ft" "$WINESRC/android/freetype.sh"
           echo "FT=$RUNNER_TEMP/ft" >> "$GITHUB_ENV"
 
-      # FEX lives in its own repository (project-youri/youri-FEX): upstream FEX + our patches, built and released automatically.
-      - name: FEX (arm64 only, from youri-FEX release)
-        if: matrix.abi == 'arm64-v8a'
-        run: |
-          mkdir -p "$RUNNER_TEMP/fex-out"
-          if curl -fsSL "https://github.com/project-youri/youri-FEX/releases/latest/download/fex-arm64.tar.xz" | tar xJ -C "$RUNNER_TEMP/fex-out"; then
-            echo "FEX_OUT=$RUNNER_TEMP/fex-out" >> "$GITHUB_ENV"
-          else
-            echo "::warning::no youri-FEX release yet; packaging without FEX"
-          fi
-
-      - name: Zink prebuilt (arm64 only)
-        if: matrix.abi == 'arm64-v8a'
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/zink.zip" https://github.com/project-youri/youri-zink/releases/latest/download/zink-android-arm64.zip \
-            || curl -fsSL -o "$RUNNER_TEMP/zink.zip" https://raw.githubusercontent.com/project-youri/youri-zink/main/prebuilt/zink-android-arm64.zip
-          echo "ZINK_ZIP=$RUNNER_TEMP/zink.zip" >> "$GITHUB_ENV"
-
       # Compile cache: the next build only recompiles what changed (18 min -> a few minutes).
       - name: ccache restore
         id: cc
@@ -114,7 +96,7 @@ jobs:
         run: |
           mkdir -p dist
           ABI=${{ matrix.abi }} BUILD="$RUNNER_TEMP/wine-build" MINGW="$MINGW" NDK="$NDKBIN" OUT="$GITHUB_WORKSPACE/dist" \
-            FT="$FT" FEX_OUT="${FEX_OUT:-}" ZINK_ZIP="${ZINK_ZIP:-}" "$WINESRC/android/package.sh"
+            FT="$FT" "$WINESRC/android/package.sh"
 
       - uses: actions/upload-artifact@v4
         with:
