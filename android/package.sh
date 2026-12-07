@@ -3,6 +3,8 @@
 #   ABI=arm64-v8a|x86_64  BUILD=<wine build dir>  MINGW=<llvm-mingw bin>  OUT=<dir>  [FEX_OUT=<fex.sh OUT>] [FT=<freetype prefix>] [ZINK_ZIP=<zip>]
 set -e
 : "${ABI:?}" "${BUILD:?}" "${MINGW:?}" "${OUT:?}"
+# make install may still build PE files: needs the cross compilers on PATH
+export PATH="$MINGW${NDK:+:$NDK}:$PATH"
 STAGE=$(mktemp -d)
 make -C "$BUILD" install DESTDIR="$STAGE" -j"$(nproc)" >/dev/null
 R="$OUT/winedroid-$ABI"; rm -rf "$R"; mkdir -p "$R"
