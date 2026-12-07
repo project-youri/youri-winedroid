@@ -2,7 +2,8 @@ name: Sync upstream (GameNative/proton-wine)
 
 # Takes the changes between the upstream tag we are based on and the newest upstream tag,
 # applies them onto OUR tree (3-way, so our own changes are kept) and opens a pull request.
-# Conflicts are left as markers and the PR is a draft. Merging the PR publishes a new release.
+# Conflicts are left as markers and the PR is a draft (a human resolves it).
+# Clean PR: winedroid.yml builds the branch and, when green on every ABI, merges it and publishes the release by itself.
 on:
   schedule: [{cron: '17 4 * * *'}]
   workflow_dispatch:
@@ -79,7 +80,7 @@ jobs:
 
           $FILES"
           else
-            BODY="Upstream $OLD -> $NEW applied cleanly onto our tree. The Winedroid build runs on this branch; merge when it is green to publish a release."; DRAFT=""
+            BODY="Upstream $OLD -> $NEW applied cleanly onto our tree. The Winedroid build runs on this branch; when it is green the PR is merged automatically and a release is published."; DRAFT=""
           fi
           gh pr create --base "${{ github.event.repository.default_branch }}" --head "sync/$NEW" --title "Sync upstream $NEW" --body "$BODY" $DRAFT
           # PRs opened with GITHUB_TOKEN do not trigger workflows, so start the build explicitly

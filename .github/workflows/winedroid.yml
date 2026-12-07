@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
   issues: write
 
 env:
@@ -99,12 +100,36 @@ jobs:
           path: dist/*.tar.xz
           if-no-files-found: error
 
-  release:
-    if: github.ref == 'refs/heads/main'
+  # sync/<tag> branch, build green on every ABI, PR is not a draft (no conflicts): merge it by itself
+  merge:
+    if: startsWith(github.ref, 'refs/heads/sync/')
     needs: build
+    runs-on: ubuntu-24.04
+    outputs:
+      merged: ${{ steps.m.outputs.merged }}
+      sha: ${{ steps.m.outputs.sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - id: m
+        run: |
+          BR="${GITHUB_REF_NAME}"
+          read -r NUM DRAFT < <(gh pr list --head "$BR" --state open --json number,isDraft -q '.[0]|"\(.number) \(.isDraft)"')
+          if [ -z "$NUM" ] || [ "$DRAFT" = true ]; then echo "no mergeable PR for $BR (missing or draft/conflicts): leaving it to a human"; exit 0; fi
+          gh pr merge "$NUM" --squash --delete-branch
+          git fetch -q origin main
+          echo "merged=true" >> "$GITHUB_OUTPUT"; echo "sha=$(git rev-parse origin/main)" >> "$GITHUB_OUTPUT"
+
+  release:
+    # normal: a run on main. Or: a sync run whose PR was just merged (the merge by GITHUB_TOKEN triggers no push build)
+    if: always() && needs.build.result == 'success' && (github.ref == 'refs/heads/main' || needs.merge.outputs.merged == 'true')
+    needs: [build, merge]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with: {ref: "${{ needs.merge.outputs.sha || github.sha }}"}
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -114,5 +139,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           UP=$(cat UPSTREAM)
-          gh release create "winedroid-${UP}-${GITHUB_RUN_NUMBER}" dist/*.tar.xz --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          gh release create "winedroid-${UP}-${GITHUB_RUN_NUMBER}" dist/*.tar.xz --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" \
             --title "Winedroid on ${UP}" --notes "GameNative/proton-wine ${UP} + project-youri changes (build ${GITHUB_RUN_NUMBER})."
