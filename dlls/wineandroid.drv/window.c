@@ -25,6 +25,11 @@
 #include <android/native_window.h>
 
 #include "androiddrv.h"
+#include "ntuser.h"
+
+#include "wine/debug.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(androiddrv);
 
 static pthread_mutex_t window_mutex = PTHREAD_MUTEX_INITIALIZER;
 static ANativeWindow *main_window;
@@ -116,4 +121,130 @@ struct client_surface *android_client_surface_create( HWND hwnd, ANativeWindow *
     if (!(surface = client_surface_create( sizeof(*surface), &android_vulkan_client_funcs, hwnd ))) return NULL;
     surface->window = window;
     return &surface->client;
+}
+
+/***********************************************************************
+ *           Window surfaces (GDI windows)
+ *
+ * Every top-level window draws into a DIB owned by win32u. On flush the dirty part is
+ * copied (BGRA -> RGBA) into the ANativeWindow at the window's screen position and posted.
+ * This is the software path: ordinary Windows programs and the desktop. Games use the
+ * Vulkan/OpenGL client surfaces above, which own the ANativeWindow instead (the lock then fails
+ * and the flush does nothing).
+ */
+struct android_window_surface
+{
+    struct window_surface header;
+    int origin_x, origin_y;   /* screen position of the surface rect */
+};
+
+static struct android_window_surface *get_android_surface( struct window_surface *surface )
+{
+    return CONTAINING_RECORD( surface, struct android_window_surface, header );
+}
+
+static void android_surface_set_clip( struct window_surface *surface, const RECT *rects, UINT count )
+{
+}
+
+static BOOL android_surface_flush( struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
+                                   const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
+                                   const BITMAPINFO *shape_info, const void *shape_bits )
+{
+    struct android_window_surface *surface = get_android_surface( window_surface );
+    static BOOL format_set;
+    ANativeWindow_Buffer buffer;
+    ANativeWindow *window;
+    int src_stride = color_info->bmiHeader.biWidth, x0, y0, x1, y1, w, h, y;
+    ARect area;
+
+    pthread_mutex_lock( &window_mutex );
+    window = main_window;
+    if (window) ANativeWindow_acquire( window );
+    pthread_mutex_unlock( &window_mutex );
+    if (!window) return TRUE;
+
+    /* dirty (surface coordinates) -> screen, clipped to the display */
+    x0 = max( 0, surface->origin_x + dirty->left );
+    y0 = max( 0, surface->origin_y + dirty->top );
+    x1 = min( android_display.width, surface->origin_x + dirty->right );
+    y1 = min( android_display.height, surface->origin_y + dirty->bottom );
+    if (x1 <= x0 || y1 <= y0) goto done;
+
+    if (!format_set)
+    {
+        ANativeWindow_setBuffersGeometry( window, 0, 0, WINDOW_FORMAT_RGBA_8888 );
+        format_set = TRUE;
+    }
+    area.left = x0; area.top = y0; area.right = x1; area.bottom = y1;
+    if (ANativeWindow_lock( window, &buffer, &area ))
+    {
+        WARN( "ANativeWindow_lock failed (surface owned by GL/Vulkan?)\n" );
+        goto done;
+    }
+    w = x1 - x0;
+    h = y1 - y0;
+    for (y = 0; y < h; y++)
+    {
+        const UINT *src = (const UINT *)color_bits + (y0 - surface->origin_y + y) * src_stride + (x0 - surface->origin_x);
+        UINT *dst = (UINT *)buffer.bits + (y0 + y) * buffer.stride + x0;
+        int x;
+        for (x = 0; x < w; x++)
+        {
+            UINT p = src[x];   /* 0xAARRGGBB in memory BGRA */
+            dst[x] = 0xff000000 | (p & 0x0000ff00) | ((p & 0x00ff0000) >> 16) | ((p & 0x000000ff) << 16);
+        }
+    }
+    ANativeWindow_unlockAndPost( window );
+done:
+    ANativeWindow_release( window );
+    return TRUE;
+}
+
+static void android_surface_destroy( struct window_surface *surface )
+{
+}
+
+static const struct window_surface_funcs android_window_surface_funcs =
+{
+    android_surface_set_clip,
+    android_surface_flush,
+    android_surface_destroy,
+};
+
+BOOL ANDROID_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **window_surface )
+{
+    char buffer[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
+    BITMAPINFO *info = (BITMAPINFO *)buffer;
+    struct window_surface *previous = *window_surface;
+
+    TRACE( "hwnd %p layered %d rect %s\n", hwnd, layered, wine_dbgstr_rect( surface_rect ));
+
+    if (previous && previous->funcs == &android_window_surface_funcs) return TRUE;
+
+    memset( info, 0, sizeof(*info) );
+    info->bmiHeader.biSize        = sizeof(info->bmiHeader);
+    info->bmiHeader.biWidth       = surface_rect->right;
+    info->bmiHeader.biHeight      = -surface_rect->bottom;   /* top-down */
+    info->bmiHeader.biPlanes      = 1;
+    info->bmiHeader.biBitCount    = 32;
+    info->bmiHeader.biSizeImage   = surface_rect->right * surface_rect->bottom * 4;
+    info->bmiHeader.biCompression = BI_RGB;
+
+    *window_surface = window_surface_create( sizeof(struct android_window_surface), &android_window_surface_funcs,
+                                             hwnd, surface_rect, info, 0 );
+    if (previous) window_surface_release( previous );
+    return TRUE;
+}
+
+void ANDROID_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+                               const struct window_rects *new_rects, struct window_surface *surface )
+{
+    TRACE( "hwnd %p %s surface %p\n", hwnd, debugstr_window_rects( new_rects ), surface );
+    if (!surface || surface->funcs != &android_window_surface_funcs) return;
+    window_surface_lock( surface );
+    get_android_surface( surface )->origin_x = new_rects->visible.left;
+    get_android_surface( surface )->origin_y = new_rects->visible.top;
+    window_surface_unlock( surface );
+    window_surface_flush( surface );
 }
