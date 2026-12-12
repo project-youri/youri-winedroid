@@ -50,6 +50,20 @@ static BOOL main_window_in_use;
 static UINT *shadow;
 static int shadow_w, shadow_h;
 
+/* Frames shown so far: software presents and GL swaps (Vulkan presents go straight to the GPU, not counted yet). */
+static unsigned int frame_counter;
+
+void android_count_frame(void)
+{
+    __atomic_add_fetch( &frame_counter, 1, __ATOMIC_RELAXED );
+}
+
+__attribute__((visibility("default")))
+unsigned int wine_android_frame_count(void)
+{
+    return __atomic_load_n( &frame_counter, __ATOMIC_RELAXED );
+}
+
 /* window_mutex held */
 static void present_area( int x0, int y0, int x1, int y1 )
 {
@@ -72,6 +86,7 @@ static void present_area( int x0, int y0, int x1, int y1 )
     for (y = y0; y < y1; y++)
         memcpy( (UINT *)buffer.bits + y * buffer.stride + x0, shadow + y * shadow_w + x0, (x1 - x0) * sizeof(UINT) );
     ANativeWindow_unlockAndPost( main_window );
+    android_count_frame();
 }
 
 __attribute__((visibility("default")))

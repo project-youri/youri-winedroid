@@ -45,6 +45,7 @@ extern struct android_display_mode android_display;
 enum { ANDROID_TOUCH_DOWN, ANDROID_TOUCH_UP, ANDROID_TOUCH_MOVE, ANDROID_TOUCH_CANCEL };
 extern NTSTATUS androiddrv_unix_input_loop( void *arg );
 
+extern void android_count_frame(void);
 extern ANativeWindow *android_acquire_main_window(void);
 extern void android_release_main_window( ANativeWindow *window );
 extern struct client_surface *android_client_surface_create( HWND hwnd, ANativeWindow *window );

@@ -100,7 +100,9 @@ static BOOL android_drawable_swap( struct opengl_drawable *base )
 
     /* Secondary (pbuffer) windows are never shown: nothing to swap. */
     if (!gl->window) return TRUE;
-    return funcs->p_eglSwapBuffers( egl->display, base->surface );
+    if (!funcs->p_eglSwapBuffers( egl->display, base->surface )) return FALSE;
+    android_count_frame();
+    return TRUE;
 }
 
 static const struct opengl_drawable_funcs android_drawable_funcs =

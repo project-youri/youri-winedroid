@@ -9,6 +9,10 @@ these C functions directly (JNI → `dlsym`). All are in `wineandroid.so`.
   one). Call before the first window is created. `NULL` releases it.
   Android allows one producer per window: only the first GL/Vulkan window shows.
 
+- `unsigned int wine_android_frame_count(void)`
+  Frames shown so far (software presents and OpenGL swaps; Vulkan presents are not counted yet).
+  Sample it once a second and take the difference for an FPS counter.
+
 ## Input (any thread, never blocks)
 - `void wine_android_input_touch(int action, int pointer_id, float x, float y)`
   action: 0 DOWN, 1 UP, 2 MOVE, 3 CANCEL (map from `MotionEvent`). Coordinates in
