@@ -97,32 +97,18 @@ static void fb_attach(void)
     TRACE( "shared framebuffer %ux%u\n", fb->width, fb->height );
 }
 
-/* The same spinlock also guards the pixels, so the host's compositor copies a whole frame and never
- * a half-written one: hold it around the copy and the rectangle update, then signal once. */
-static void fb_lock(void)
+static void fb_mark_dirty( int x0, int y0, int x1, int y1 )
 {
+    uint64_t one = 1;
+
     while (__atomic_exchange_n( &fb->lock, 1, __ATOMIC_ACQUIRE )) sched_yield();
-}
-
-static void fb_unlock(void)
-{
-    __atomic_store_n( &fb->lock, 0, __ATOMIC_RELEASE );
-}
-
-static void fb_mark_dirty_locked( int x0, int y0, int x1, int y1 )
-{
     if (fb->dx1 <= fb->dx0) { fb->dx0 = x0; fb->dy0 = y0; fb->dx1 = x1; fb->dy1 = y1; }
     else
     {
         fb->dx0 = min( fb->dx0, x0 ); fb->dy0 = min( fb->dy0, y0 );
         fb->dx1 = max( fb->dx1, x1 ); fb->dy1 = max( fb->dy1, y1 );
     }
-}
-
-static void fb_signal(void)
-{
-    uint64_t one = 1;
-
+    __atomic_store_n( &fb->lock, 0, __ATOMIC_RELEASE );
     if (write( fb_event, &one, sizeof(one) ) < 0) { /* the compositor polls anyway */ }
 }
 
@@ -258,7 +244,6 @@ static BOOL android_surface_flush( struct window_surface *window_surface, const 
     y1 = min( (int)fb->height, surface->origin_y + dirty->bottom );
     if (x1 <= x0 || y1 <= y0) return TRUE;
 
-    fb_lock();
     for (y = y0; y < y1; y++)
     {
         const UINT *src = (const UINT *)color_bits + (y - surface->origin_y) * src_stride + (x0 - surface->origin_x);
@@ -270,9 +255,7 @@ static BOOL android_surface_flush( struct window_surface *window_surface, const 
             dst[x] = 0xff000000 | (p & 0x0000ff00) | ((p & 0x00ff0000) >> 16) | ((p & 0x000000ff) << 16);
         }
     }
-    fb_mark_dirty_locked( x0, y0, x1, y1 );
-    fb_unlock();
-    fb_signal();
+    fb_mark_dirty( x0, y0, x1, y1 );
     return TRUE;
 }
 
