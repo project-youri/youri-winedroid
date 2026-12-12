@@ -66,10 +66,10 @@ unsigned int wine_android_frame_count(void)
     return __atomic_load_n( &frame_counter, __ATOMIC_RELAXED );
 }
 
-/* The screen: a framebuffer in shared memory, written by every Wine process and shown by the host app's GPU
- * compositor. WINEANDROID_FB = "fd,eventfd,size", inherited from the host through exec(). */
+/* The screen: window slots and pixel buffers in shared memory, written by every Wine process and drawn by the
+ * host app's GPU compositor. WINEANDROID_FB = "fd,eventfd,size", inherited from the host through exec(). */
 static struct youri_fb_header *fb;
-static unsigned char *fb_pixels;
+static unsigned char *fb_arena;
 static int fb_event = -1;
 static pthread_once_t fb_once = PTHREAD_ONCE_INIT;
 
@@ -88,28 +88,80 @@ static void fb_attach(void)
     map = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
     if (map == MAP_FAILED || ((struct youri_fb_header *)map)->magic != YOURI_FB_MAGIC)
     {
-        ERR( "cannot map the shared framebuffer (fd %d, %zu bytes)\n", fd, size );
+        ERR( "cannot map the shared screen (fd %d, %zu bytes): is the host app older than this Winedroid?\n", fd, size );
         return;
     }
     fb = map;
-    fb_pixels = (unsigned char *)map + YOURI_FB_HEADER;
+    fb_arena = (unsigned char *)map + YOURI_ARENA_OFFSET;
     fb_event = ev;
-    TRACE( "shared framebuffer %ux%u\n", fb->width, fb->height );
+    TRACE( "shared screen %ux%u\n", fb->width, fb->height );
 }
 
-static void fb_mark_dirty( int x0, int y0, int x1, int y1 )
+static void fb_lock(void) { while (__atomic_exchange_n( &fb->lock, 1, __ATOMIC_ACQUIRE )) sched_yield(); }
+static void fb_unlock(void) { __atomic_store_n( &fb->lock, 0, __ATOMIC_RELEASE ); }
+
+/* Something the compositor must draw changed. */
+static void fb_wake(void)
 {
     uint64_t one = 1;
 
-    while (__atomic_exchange_n( &fb->lock, 1, __ATOMIC_ACQUIRE )) sched_yield();
-    if (fb->dx1 <= fb->dx0) { fb->dx0 = x0; fb->dy0 = y0; fb->dx1 = x1; fb->dy1 = y1; }
-    else
-    {
-        fb->dx0 = min( fb->dx0, x0 ); fb->dy0 = min( fb->dy0, y0 );
-        fb->dx1 = max( fb->dx1, x1 ); fb->dy1 = max( fb->dy1, y1 );
-    }
-    __atomic_store_n( &fb->lock, 0, __ATOMIC_RELEASE );
+    __atomic_add_fetch( &fb->changes, 1, __ATOMIC_RELEASE );
     if (write( fb_event, &one, sizeof(one) ) < 0) { /* the compositor polls anyway */ }
+}
+
+/* Gives a window a slot and a buffer of w x h pixels in the arena (first fit). Returns -1 when there is no room. */
+static int slot_alloc( HWND hwnd, int w, int h )
+{
+    uint64_t bytes = ((uint64_t)w * h * 4 + 4095) & ~4095ull, cand = 0;
+    int i, j, slot = -1, moved;
+
+    pthread_once( &fb_once, fb_attach );
+    if (!fb || w <= 0 || h <= 0) return -1;
+
+    fb_lock();
+    for (i = 0; i < YOURI_MAX_WINDOWS; i++) if (fb->win[i].state == YOURI_WIN_FREE) { slot = i; break; }
+    if (slot >= 0)
+    {
+        do
+        {
+            moved = 0;
+            for (j = 0; j < YOURI_MAX_WINDOWS; j++)
+            {
+                struct youri_window *o = &fb->win[j];
+                uint64_t o_bytes = ((uint64_t)o->w * o->h * 4 + 4095) & ~4095ull;
+                if (o->state == YOURI_WIN_FREE) continue;
+                if (cand < o->off + o_bytes && o->off < cand + bytes) { cand = o->off + o_bytes; moved = 1; }
+            }
+        } while (moved);
+        if (cand + bytes <= fb->arena_size)
+        {
+            struct youri_window *n = &fb->win[slot];
+            n->state = YOURI_WIN_HIDDEN;   /* shown by its first flush */
+            n->seq = 0;
+            n->gen++;
+            n->w = w; n->h = h;
+            n->x = n->y = 0;
+            n->off = (uint32_t)cand;
+            n->dy0 = n->dy1 = 0;
+            n->z = (fb->zcounter += 2);
+            n->hwnd = (UINT_PTR)hwnd;
+        }
+        else slot = -1;
+    }
+    fb_unlock();
+    if (slot < 0) ERR( "no room for a %dx%d window buffer\n", w, h );
+    else memset( fb_arena + fb->win[slot].off, 0, bytes );
+    return slot;
+}
+
+static void slot_free( int slot )
+{
+    if (!fb || slot < 0) return;
+    fb_lock();
+    fb->win[slot].state = YOURI_WIN_FREE;
+    fb->win[slot].w = fb->win[slot].h = 0;
+    fb_unlock();
+    fb_wake();
 }
 
 /***********************************************************************
@@ -214,8 +266,10 @@ struct client_surface *android_client_surface_create( HWND hwnd, ANativeWindow *
 struct android_window_surface
 {
     struct window_surface header;
+    int slot;                 /* window slot in the shared screen, -1 when there is none */
     int origin_x, origin_y;   /* screen position of the surface rect */
-    RECT last;                /* where the window was on screen the last time */
+    BOOL hidden;              /* the window was hidden but kept its surface */
+    BOOL painted;             /* the first flush happened: there is something to show */
 };
 
 static struct android_window_surface *get_android_surface( struct window_surface *surface )
@@ -227,40 +281,55 @@ static void android_surface_set_clip( struct window_surface *surface, const RECT
 {
 }
 
+/* Publishes the position and visibility of the surface's window. */
+static void surface_publish( struct android_window_surface *s )
+{
+    struct youri_window *w;
+
+    if (!fb || s->slot < 0) return;
+    w = &fb->win[s->slot];
+    fb_lock();
+    w->x = s->origin_x;
+    w->y = s->origin_y;
+    w->state = (s->painted && !s->hidden) ? YOURI_WIN_VISIBLE : YOURI_WIN_HIDDEN;
+    fb_unlock();
+    fb_wake();
+}
+
 static BOOL android_surface_flush( struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
                                    const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
                                    const BITMAPINFO *shape_info, const void *shape_bits )
 {
     struct android_window_surface *surface = get_android_surface( window_surface );
-    int src_stride = color_info->bmiHeader.biWidth, x0, y0, x1, y1, y;
+    int w = color_info->bmiHeader.biWidth, h = abs( color_info->bmiHeader.biHeight ), y0, y1;
+    struct youri_window *win;
 
-    pthread_once( &fb_once, fb_attach );
-    if (!fb) return TRUE;
+    if (!fb || surface->slot < 0) return TRUE;
+    win = &fb->win[surface->slot];
+    if ((int)win->w != w || (int)win->h != h) return TRUE;   /* a stale surface of a window that was resized */
 
-    /* dirty (surface coordinates) -> screen, clipped to the display */
-    x0 = max( 0, surface->origin_x + dirty->left );
-    y0 = max( 0, surface->origin_y + dirty->top );
-    x1 = min( (int)fb->width, surface->origin_x + dirty->right );
-    y1 = min( (int)fb->height, surface->origin_y + dirty->bottom );
-    if (x1 <= x0 || y1 <= y0) return TRUE;
+    y0 = max( 0, dirty->top );
+    y1 = min( h, dirty->bottom );
+    if (y1 <= y0) return TRUE;
 
-    for (y = y0; y < y1; y++)
-    {
-        const UINT *src = (const UINT *)color_bits + (y - surface->origin_y) * src_stride + (x0 - surface->origin_x);
-        UINT *dst = (UINT *)fb_pixels + (size_t)y * fb->width + x0;
-        int x;
-        for (x = 0; x < x1 - x0; x++)
-        {
-            UINT p = src[x];   /* BGRA in memory */
-            dst[x] = 0xff000000 | (p & 0x0000ff00) | ((p & 0x00ff0000) >> 16) | ((p & 0x000000ff) << 16);
-        }
-    }
-    fb_mark_dirty( x0, y0, x1, y1 );
+    /* the buffer has the same layout as the DIB (BGRA, top-down, same stride): copy the changed rows */
+    __atomic_add_fetch( &win->seq, 1, __ATOMIC_ACQ_REL );   /* odd: the compositor will not read it now */
+    memcpy( fb_arena + win->off + (size_t)y0 * w * 4, (const unsigned char *)color_bits + (size_t)y0 * w * 4,
+            (size_t)(y1 - y0) * w * 4 );
+    __atomic_add_fetch( &win->seq, 1, __ATOMIC_ACQ_REL );
+
+    fb_lock();
+    if (win->dy1 <= win->dy0) { win->dy0 = y0; win->dy1 = y1; }
+    else { win->dy0 = min( win->dy0, y0 ); win->dy1 = max( win->dy1, y1 ); }
+    fb_unlock();
+    if (!surface->painted) { surface->painted = TRUE; surface_publish( surface ); }
+    else fb_wake();
     return TRUE;
 }
 
-static void android_surface_destroy( struct window_surface *surface )
+static void android_surface_destroy( struct window_surface *window_surface )
 {
+    slot_free( get_android_surface( window_surface )->slot );
 }
 
 static const struct window_surface_funcs android_window_surface_funcs =
@@ -275,6 +344,7 @@ BOOL ANDROID_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_r
     char buffer[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
     BITMAPINFO *info = (BITMAPINFO *)buffer;
     struct window_surface *previous = *window_surface;
+    struct android_window_surface *s;
 
     TRACE( "hwnd %p layered %d rect %s\n", hwnd, layered, wine_dbgstr_rect( surface_rect ));
 
@@ -291,7 +361,10 @@ BOOL ANDROID_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_r
 
     *window_surface = window_surface_create( sizeof(struct android_window_surface), &android_window_surface_funcs,
                                              hwnd, surface_rect, info, 0 );
-    memset( &get_android_surface( *window_surface )->last, 0, sizeof(RECT) );
+    s = get_android_surface( *window_surface );
+    s->slot = slot_alloc( hwnd, surface_rect->right, surface_rect->bottom );
+    s->origin_x = s->origin_y = 0;
+    s->hidden = s->painted = FALSE;
     if (previous) window_surface_release( previous );
     return TRUE;
 }
@@ -314,32 +387,38 @@ BOOL ANDROID_HasWindowManager( const char *name )
 void ANDROID_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                const struct window_rects *new_rects, struct window_surface *surface )
 {
-    RECT old = {0}, r;
-    BOOL have_old = FALSE, moved = FALSE;
-
     TRACE( "hwnd %p %s surface %p\n", hwnd, debugstr_window_rects( new_rects ), surface );
-    if (surface && surface->funcs == &android_window_surface_funcs)
+    if (!surface || surface->funcs != &android_window_surface_funcs || !fb) return;
+
     {
         struct android_window_surface *s = get_android_surface( surface );
 
-        window_surface_lock( surface );
-        old = s->last;
-        have_old = old.right > old.left && old.bottom > old.top;
+        if (s->slot < 0) return;
         s->origin_x = new_rects->visible.left;
         s->origin_y = new_rects->visible.top;
-        s->last = new_rects->visible;
-        window_surface_unlock( surface );
-        window_surface_flush( surface );
-        moved = have_old && (old.left != new_rects->visible.left || old.top != new_rects->visible.top ||
-                             old.right != new_rects->visible.right || old.bottom != new_rects->visible.bottom);
-    }
+        if (swp_flags & SWP_HIDEWINDOW) s->hidden = TRUE;
+        if (swp_flags & SWP_SHOWWINDOW) s->hidden = FALSE;
 
-    /* The screen is one framebuffer, there is no window manager to expose what a window used to cover:
-     * when a top-level window goes away or moves, make everything under its old place repaint. */
-    if (((swp_flags & SWP_HIDEWINDOW) || moved) && NtUserGetAncestor( hwnd, GA_PARENT ) == NtUserGetDesktopWindow())
-    {
-        if (have_old) r = old;
-        else { r.left = r.top = 0; r.right = android_display.width; r.bottom = android_display.height; }
-        NtUserRedrawWindow( NtUserGetDesktopWindow(), &r, 0, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME );
+        /* stacking order: the compositor draws higher z in front */
+        if (!(swp_flags & SWP_NOZORDER))
+        {
+            struct youri_window *w = &fb->win[s->slot];
+            int i;
+
+            fb_lock();
+            if (insert_after == HWND_TOP || insert_after == HWND_TOPMOST) w->z = (fb->zcounter += 2);
+            else if (insert_after == HWND_BOTTOM) w->z = (fb->zcounter += 2) - (1ll << 40) * 2;   /* far below all */
+            else if (insert_after != HWND_NOTOPMOST)
+            {
+                for (i = 0; i < YOURI_MAX_WINDOWS; i++)
+                    if (fb->win[i].state != YOURI_WIN_FREE && fb->win[i].hwnd == (UINT_PTR)insert_after)
+                    {
+                        w->z = fb->win[i].z - 1;   /* right behind the window it is inserted after */
+                        break;
+                    }
+            }
+            fb_unlock();
+        }
+        surface_publish( s );
     }
 }

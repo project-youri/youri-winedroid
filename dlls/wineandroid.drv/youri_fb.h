@@ -1,17 +1,38 @@
-/* Shared framebuffer between the host app (compositor) and every Wine process (wineandroid.drv).
- * Keep identical to cpp/youri_fb.h in the wine-youri host app. */
+/* Shared screen between the host app (GPU compositor) and every Wine process (wineandroid.drv).
+ * Every top-level window owns a slot: its position, size, stacking order and a pixel buffer inside the arena.
+ * The Wine processes write BGRA pixels into their buffers; the compositor draws all windows in order.
+ * Keep identical to dlls/wineandroid.drv/youri_fb.h (youri-winedroid) and cpp/youri_fb.h (wine-youri host). */
 #ifndef YOURI_FB_H
 #define YOURI_FB_H
 #include <stdint.h>
 
-#define YOURI_FB_MAGIC 0x31424659u   /* "YFB1" */
-#define YOURI_FB_HEADER 4096         /* pixels start here: RGBA, top-down, stride = width * 4 */
+#define YOURI_FB_MAGIC 0x32424659u        /* "YFB2" */
+#define YOURI_MAX_WINDOWS 128
+#define YOURI_ARENA_OFFSET 65536          /* pixel buffers start here */
+
+enum { YOURI_WIN_FREE = 0, YOURI_WIN_HIDDEN = 1, YOURI_WIN_VISIBLE = 2 };
+
+struct youri_window
+{
+    uint32_t state;                       /* YOURI_WIN_*, guarded by the header lock */
+    uint32_t seq;                         /* odd while a writer is copying pixels, even otherwise */
+    uint32_t gen;                         /* changes when the slot gets a new buffer */
+    uint32_t w, h;                        /* buffer size in pixels, stride = w * 4, BGRA, top-down */
+    int32_t  x, y;                        /* screen position */
+    uint32_t off;                         /* buffer offset inside the arena, in bytes */
+    int32_t  dy0, dy1;                    /* changed rows (empty when dy1 <= dy0), guarded by the lock */
+    int64_t  z;                           /* stacking order, higher is in front */
+    uint64_t hwnd;
+};
 
 struct youri_fb_header
 {
     uint32_t magic;
-    uint32_t width, height;
-    uint32_t lock;                   /* spinlock for the dirty rectangle */
-    int32_t  dx0, dy0, dx1, dy1;     /* dirty rectangle (empty when dx1 <= dx0), guarded by lock */
+    uint32_t width, height;               /* the Wine screen */
+    uint32_t lock;                        /* spinlock for everything marked "guarded" */
+    uint32_t arena_size;
+    uint32_t changes;                     /* grows with every change the compositor must draw */
+    int64_t  zcounter;
+    struct youri_window win[YOURI_MAX_WINDOWS];
 };
 #endif
