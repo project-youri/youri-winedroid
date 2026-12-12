@@ -268,6 +268,7 @@ struct android_window_surface
     struct window_surface header;
     int slot;                 /* window slot in the shared screen, -1 when there is none */
     int origin_x, origin_y;   /* screen position of the surface rect */
+    int vis_w, vis_h;         /* size of the window inside the (padded) surface */
     BOOL hidden;              /* the window was hidden but kept its surface */
     BOOL painted;             /* the first flush happened: there is something to show */
 };
@@ -291,6 +292,8 @@ static void surface_publish( struct android_window_surface *s )
     fb_lock();
     w->x = s->origin_x;
     w->y = s->origin_y;
+    w->vw = s->vis_w;
+    w->vh = s->vis_h;
     w->state = (s->painted && !s->hidden) ? YOURI_WIN_VISIBLE : YOURI_WIN_HIDDEN;
     fb_unlock();
     fb_wake();
@@ -364,6 +367,7 @@ BOOL ANDROID_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_r
     s = get_android_surface( *window_surface );
     s->slot = slot_alloc( hwnd, surface_rect->right, surface_rect->bottom );
     s->origin_x = s->origin_y = 0;
+    s->vis_w = s->vis_h = 0;   /* unknown until the first position change: not drawn before */
     s->hidden = s->painted = FALSE;
     if (previous) window_surface_release( previous );
     return TRUE;
@@ -396,6 +400,8 @@ void ANDROID_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UI
         if (s->slot < 0) return;
         s->origin_x = new_rects->visible.left;
         s->origin_y = new_rects->visible.top;
+        s->vis_w = new_rects->visible.right - new_rects->visible.left;
+        s->vis_h = new_rects->visible.bottom - new_rects->visible.top;
         if (swp_flags & SWP_HIDEWINDOW) s->hidden = TRUE;
         if (swp_flags & SWP_SHOWWINDOW) s->hidden = FALSE;
 

@@ -19,6 +19,7 @@ struct youri_window
     uint32_t gen;                         /* changes when the slot gets a new buffer */
     uint32_t w, h;                        /* buffer size in pixels, stride = w * 4, BGRA, top-down */
     int32_t  x, y;                        /* screen position */
+    uint32_t vw, vh;                      /* visible size: the buffer is padded to multiples of 128, only vw x vh is the window */
     uint32_t off;                         /* buffer offset inside the arena, in bytes */
     int32_t  dy0, dy1;                    /* changed rows (empty when dy1 <= dy0), guarded by the lock */
     int64_t  z;                           /* stacking order, higher is in front */
