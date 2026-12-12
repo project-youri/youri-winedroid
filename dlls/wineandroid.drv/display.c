@@ -22,6 +22,9 @@
 
 #include "config.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
 
@@ -46,6 +49,11 @@ UINT ANDROID_UpdateDisplayDevices( const struct gdi_device_manager *device_manag
     struct pci_id pci_id = {0};
     struct gdi_monitor monitor = {0};
     DEVMODEW mode = {.dmSize = sizeof(mode)};
+
+    /* only the process that got the Surface knows its size; explorer and the others learn it from the host's env */
+    if (sscanf( getenv( "WINEANDROID_DISPLAY" ) ? getenv( "WINEANDROID_DISPLAY" ) : "", "%dx%d@%d",
+                &android_display.width, &android_display.height, &android_display.refresh_hz ) < 2)
+        WARN( "WINEANDROID_DISPLAY not set, using %dx%d\n", android_display.width, android_display.height );
 
     TRACE( "%dx%d@%d\n", android_display.width, android_display.height, android_display.refresh_hz );
 
