@@ -8,21 +8,9 @@ these C functions directly (JNI → `dlsym`). All are in `wineandroid.so`.
   Give Wine the Surface to draw on (and the display refresh rate; 0 keeps the old
   one). Call before the first window is created. `NULL` releases it.
   Android allows one producer per window: only the first GL/Vulkan window shows.
-  Normal windows do **not** need this: they go through the shared framebuffer below.
-
-## Shared framebuffer (normal window path)
-- The host creates one shared-memory buffer and passes `WINEANDROID_FB="fd,eventfd,size"`
-  to every Wine process through `exec()`. Layout is in `dlls/wineandroid.drv/youri_fb.h`
-  (keep identical to `host/app/src/main/cpp/youri_fb.h`): a 4096-byte header
-  (`magic` "YFB1", `width`, `height`, spinlocked dirty rect `dx0,dy0,dx1,dy1`) followed
-  by RGBA pixels, top-down, stride = width * 4.
-- Wine writes pixels and marks the dirty rectangle, then signals the eventfd; the
-  host's GPU compositor shows it. No `ANativeWindow_lock` is involved.
-- `WINEANDROID_DISPLAY="<width>x<height>"` gives the display size to processes that do
-  not have the Surface. Without `WINEANDROID_FB` the host is too old and nothing is shown.
 
 - `unsigned int wine_android_frame_count(void)`
-  GL swaps so far (software presents are gone; the host counts its own composited frames).
+  Frames shown so far (software presents and OpenGL swaps; Vulkan presents are not counted yet).
   Sample it once a second and take the difference for an FPS counter.
 
 ## Input (any thread, never blocks)
@@ -57,9 +45,6 @@ re-execs `bin/wine-preloader` (check_command_line -> reexec_loader) and the exec
 whole app process: other threads die (their pthread_create fails with EAGAIN) and the app just
 disappears without a message. Wine child processes set it themselves.
 
-`WINEANDROID_FRAMES=1` restores Windows captions/frames; by default the driver reports
-`steamcompmgr`, so Wine runs undecorated and maximised windows fill the display.
-
 ## Android seccomp: a disallowed syscall KILLS the process
 
 Android's app seccomp filter does not return ENOSYS for syscalls it does not list; it raises
@@ -78,6 +63,6 @@ The Winedroid release contains **only Wine** (`winedroid-<abi>.tar.xz`). The hos
 | Winedroid | `youri-winedroid` → `winedroid-<abi>.tar.xz` | extract to `files/winedroid-<abi>/` |
 | FEX (arm64 only, x86 apps) | `youri-FEX` → `fex-arm64.tar.xz` (`pe/*.dll`, `unix/*.so`) | `pe/*.dll` → `<root>/lib/wine/aarch64-windows/`, `unix/*.so` → `<root>/lib/wine/aarch64-unix/` |
 | Zink (OpenGL on Vulkan) | `youri-zink` → `zink-android-arm64.zip` | extract to `files/components/zink/` (keep out of the Wine tree) |
-| DXVK (Direct3D 8-11) | `youri-dxvk` → `dxvk-android.tar.xz` | copy the DLLs into the prefix `system32`/`syswow64` when the prefix is created |
+| DXVK (Direct3D 8-11) | `yuri-dxvk` → `dxvk-android.tar.xz` | copy the DLLs into the prefix `system32`/`syswow64` when the prefix is created |
 
 `<root>` = `files/winedroid-<abi>/<abi>`. Updating one component never requires touching the others.
