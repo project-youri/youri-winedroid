@@ -22,11 +22,18 @@
 
 #include "config.h"
 
+#include <fcntl.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/mman.h>
 #include <android/native_window.h>
 
 #include "androiddrv.h"
+#include "youri_fb.h"
 #include "ntuser.h"
 
 #include "wine/debug.h"
@@ -45,12 +52,7 @@ static BOOL main_window_in_use;
  * Passing NULL releases the window. Must be called before the first window
  * is created.
  */
-/* What the screen should show (RGBA). Android may hand out a stale buffer and widen the dirty
- * rectangle, and a Surface can be replaced (rotation, app switch): the shadow lets us repaint any part. */
-static UINT *shadow;
-static int shadow_w, shadow_h;
-
-/* Frames shown so far: software presents and GL swaps (Vulkan presents go straight to the GPU, not counted yet). */
+/* Frames shown by GL swaps (the host's compositor counts the ones it shows itself). */
 static unsigned int frame_counter;
 
 void android_count_frame(void)
@@ -64,31 +66,59 @@ unsigned int wine_android_frame_count(void)
     return __atomic_load_n( &frame_counter, __ATOMIC_RELAXED );
 }
 
-/* window_mutex held */
-static void present_area( int x0, int y0, int x1, int y1 )
-{
-    ANativeWindow_Buffer buffer;
-    ARect area;
-    int y;
+/* The screen: a framebuffer in shared memory, written by every Wine process and shown by the host app's GPU
+ * compositor. WINEANDROID_FB = "fd,eventfd,size", inherited from the host through exec(). */
+static struct youri_fb_header *fb;
+static unsigned char *fb_pixels;
+static int fb_event = -1;
+static pthread_once_t fb_once = PTHREAD_ONCE_INIT;
 
-    if (!main_window || !shadow) return;
-    area.left = x0; area.top = y0; area.right = x1; area.bottom = y1;
-    if (ANativeWindow_lock( main_window, &buffer, &area ))
+static void fb_attach(void)
+{
+    const char *s = getenv( "WINEANDROID_FB" );
+    int fd, ev;
+    size_t size;
+    void *map;
+
+    if (!s || sscanf( s, "%d,%d,%zu", &fd, &ev, &size ) != 3)
     {
-        WARN( "ANativeWindow_lock failed (surface owned by GL/Vulkan, or gone)\n" );
+        ERR( "WINEANDROID_FB not set: the host app is too old for this Winedroid, nothing will be shown\n" );
         return;
     }
-    /* Android widens the rectangle when it could not keep the old contents: cover all of it */
-    x0 = max( 0, area.left );
-    y0 = max( 0, area.top );
-    x1 = min( min( shadow_w, buffer.width ), area.right );
-    y1 = min( min( shadow_h, buffer.height ), area.bottom );
-    for (y = y0; y < y1; y++)
-        memcpy( (UINT *)buffer.bits + y * buffer.stride + x0, shadow + y * shadow_w + x0, (x1 - x0) * sizeof(UINT) );
-    ANativeWindow_unlockAndPost( main_window );
-    android_count_frame();
+    map = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
+    if (map == MAP_FAILED || ((struct youri_fb_header *)map)->magic != YOURI_FB_MAGIC)
+    {
+        ERR( "cannot map the shared framebuffer (fd %d, %zu bytes)\n", fd, size );
+        return;
+    }
+    fb = map;
+    fb_pixels = (unsigned char *)map + YOURI_FB_HEADER;
+    fb_event = ev;
+    TRACE( "shared framebuffer %ux%u\n", fb->width, fb->height );
 }
 
+static void fb_mark_dirty( int x0, int y0, int x1, int y1 )
+{
+    uint64_t one = 1;
+
+    while (__atomic_exchange_n( &fb->lock, 1, __ATOMIC_ACQUIRE )) sched_yield();
+    if (fb->dx1 <= fb->dx0) { fb->dx0 = x0; fb->dy0 = y0; fb->dx1 = x1; fb->dy1 = y1; }
+    else
+    {
+        fb->dx0 = min( fb->dx0, x0 ); fb->dy0 = min( fb->dy0, y0 );
+        fb->dx1 = max( fb->dx1, x1 ); fb->dy1 = max( fb->dy1, y1 );
+    }
+    __atomic_store_n( &fb->lock, 0, __ATOMIC_RELEASE );
+    if (write( fb_event, &one, sizeof(one) ) < 0) { /* the compositor polls anyway */ }
+}
+
+/***********************************************************************
+ *           wine_android_set_surface
+ *
+ * Called by the host app (JNI, same process) with the ANativeWindow of its
+ * SurfaceView. It is only for the GL and Vulkan paths now: the host's compositor shows the
+ * screen. Passing NULL releases the window.
+ */
 __attribute__((visibility("default")))
 void wine_android_set_surface( ANativeWindow *window, int refresh_hz )
 {
@@ -98,18 +128,12 @@ void wine_android_set_surface( ANativeWindow *window, int refresh_hz )
     if (window)
     {
         ANativeWindow_acquire( window );
-        android_display.width = ANativeWindow_getWidth( window );
-        android_display.height = ANativeWindow_getHeight( window );
-        if (refresh_hz > 0) android_display.refresh_hz = refresh_hz;
-        if (!shadow || shadow_w != android_display.width || shadow_h != android_display.height)
+        if (!getenv( "WINEANDROID_DISPLAY" ))   /* an old host: the display is the Surface */
         {
-            free( shadow );
-            shadow_w = android_display.width;
-            shadow_h = android_display.height;
-            shadow = calloc( (size_t)shadow_w * shadow_h, sizeof(UINT) );
+            android_display.width = ANativeWindow_getWidth( window );
+            android_display.height = ANativeWindow_getHeight( window );
+            if (refresh_hz > 0) android_display.refresh_hz = refresh_hz;
         }
-        ANativeWindow_setBuffersGeometry( window, 0, 0, WINDOW_FORMAT_RGBA_8888 );
-        present_area( 0, 0, shadow_w, shadow_h );
     }
     pthread_mutex_unlock( &window_mutex );
 }
@@ -209,30 +233,28 @@ static BOOL android_surface_flush( struct window_surface *window_surface, const 
     struct android_window_surface *surface = get_android_surface( window_surface );
     int src_stride = color_info->bmiHeader.biWidth, x0, y0, x1, y1, y;
 
-    pthread_mutex_lock( &window_mutex );
-    if (!shadow) goto done;
+    pthread_once( &fb_once, fb_attach );
+    if (!fb) return TRUE;
 
     /* dirty (surface coordinates) -> screen, clipped to the display */
     x0 = max( 0, surface->origin_x + dirty->left );
     y0 = max( 0, surface->origin_y + dirty->top );
-    x1 = min( shadow_w, surface->origin_x + dirty->right );
-    y1 = min( shadow_h, surface->origin_y + dirty->bottom );
-    if (x1 <= x0 || y1 <= y0) goto done;
+    x1 = min( (int)fb->width, surface->origin_x + dirty->right );
+    y1 = min( (int)fb->height, surface->origin_y + dirty->bottom );
+    if (x1 <= x0 || y1 <= y0) return TRUE;
 
     for (y = y0; y < y1; y++)
     {
         const UINT *src = (const UINT *)color_bits + (y - surface->origin_y) * src_stride + (x0 - surface->origin_x);
-        UINT *dst = shadow + y * shadow_w + x0;
+        UINT *dst = (UINT *)fb_pixels + (size_t)y * fb->width + x0;
         int x;
         for (x = 0; x < x1 - x0; x++)
         {
-            UINT p = src[x];   /* 0xAARRGGBB in memory BGRA */
+            UINT p = src[x];   /* BGRA in memory */
             dst[x] = 0xff000000 | (p & 0x0000ff00) | ((p & 0x00ff0000) >> 16) | ((p & 0x000000ff) << 16);
         }
     }
-    present_area( x0, y0, x1, y1 );
-done:
-    pthread_mutex_unlock( &window_mutex );
+    fb_mark_dirty( x0, y0, x1, y1 );
     return TRUE;
 }
 

@@ -38,6 +38,21 @@ WINE_DEFAULT_DEBUG_CHANNEL(androiddrv);
 /* Placeholder until the host app reports the real Surface size. */
 struct android_display_mode android_display = { 1920, 1080, 60 };
 
+/* The host app gives the size of the screen (the shared framebuffer) in WINEANDROID_DISPLAY="WxH@hz":
+ * every Wine process inherits it, and it must be known before the first window is created. */
+static void __attribute__((constructor)) display_from_env(void)
+{
+    const char *s = getenv( "WINEANDROID_DISPLAY" );
+    int w, h, hz = android_display.refresh_hz;
+
+    if (s && sscanf( s, "%dx%d@%d", &w, &h, &hz ) >= 2)
+    {
+        android_display.width = w;
+        android_display.height = h;
+        android_display.refresh_hz = hz;
+    }
+}
+
 /***********************************************************************
  *           ANDROID_UpdateDisplayDevices
  *
@@ -49,11 +64,6 @@ UINT ANDROID_UpdateDisplayDevices( const struct gdi_device_manager *device_manag
     struct pci_id pci_id = {0};
     struct gdi_monitor monitor = {0};
     DEVMODEW mode = {.dmSize = sizeof(mode)};
-
-    /* only the process that got the Surface knows its size; explorer and the others learn it from the host's env */
-    if (sscanf( getenv( "WINEANDROID_DISPLAY" ) ? getenv( "WINEANDROID_DISPLAY" ) : "", "%dx%d@%d",
-                &android_display.width, &android_display.height, &android_display.refresh_hz ) < 2)
-        WARN( "WINEANDROID_DISPLAY not set, using %dx%d\n", android_display.width, android_display.height );
 
     TRACE( "%dx%d@%d\n", android_display.width, android_display.height, android_display.refresh_hz );
 
