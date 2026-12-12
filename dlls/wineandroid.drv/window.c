@@ -22,6 +22,8 @@
 
 #include "config.h"
 
+#include <stdlib.h>
+#include <string.h>
 #include <android/native_window.h>
 
 #include "androiddrv.h"
@@ -43,6 +45,35 @@ static BOOL main_window_in_use;
  * Passing NULL releases the window. Must be called before the first window
  * is created.
  */
+/* What the screen should show (RGBA). Android may hand out a stale buffer and widen the dirty
+ * rectangle, and a Surface can be replaced (rotation, app switch): the shadow lets us repaint any part. */
+static UINT *shadow;
+static int shadow_w, shadow_h;
+
+/* window_mutex held */
+static void present_area( int x0, int y0, int x1, int y1 )
+{
+    ANativeWindow_Buffer buffer;
+    ARect area;
+    int y;
+
+    if (!main_window || !shadow) return;
+    area.left = x0; area.top = y0; area.right = x1; area.bottom = y1;
+    if (ANativeWindow_lock( main_window, &buffer, &area ))
+    {
+        WARN( "ANativeWindow_lock failed (surface owned by GL/Vulkan, or gone)\n" );
+        return;
+    }
+    /* Android widens the rectangle when it could not keep the old contents: cover all of it */
+    x0 = max( 0, area.left );
+    y0 = max( 0, area.top );
+    x1 = min( min( shadow_w, buffer.width ), area.right );
+    y1 = min( min( shadow_h, buffer.height ), area.bottom );
+    for (y = y0; y < y1; y++)
+        memcpy( (UINT *)buffer.bits + y * buffer.stride + x0, shadow + y * shadow_w + x0, (x1 - x0) * sizeof(UINT) );
+    ANativeWindow_unlockAndPost( main_window );
+}
+
 __attribute__((visibility("default")))
 void wine_android_set_surface( ANativeWindow *window, int refresh_hz )
 {
@@ -55,6 +86,15 @@ void wine_android_set_surface( ANativeWindow *window, int refresh_hz )
         android_display.width = ANativeWindow_getWidth( window );
         android_display.height = ANativeWindow_getHeight( window );
         if (refresh_hz > 0) android_display.refresh_hz = refresh_hz;
+        if (!shadow || shadow_w != android_display.width || shadow_h != android_display.height)
+        {
+            free( shadow );
+            shadow_w = android_display.width;
+            shadow_h = android_display.height;
+            shadow = calloc( (size_t)shadow_w * shadow_h, sizeof(UINT) );
+        }
+        ANativeWindow_setBuffersGeometry( window, 0, 0, WINDOW_FORMAT_RGBA_8888 );
+        present_area( 0, 0, shadow_w, shadow_h );
     }
     pthread_mutex_unlock( &window_mutex );
 }
@@ -152,52 +192,32 @@ static BOOL android_surface_flush( struct window_surface *window_surface, const 
                                    const BITMAPINFO *shape_info, const void *shape_bits )
 {
     struct android_window_surface *surface = get_android_surface( window_surface );
-    static BOOL format_set;
-    ANativeWindow_Buffer buffer;
-    ANativeWindow *window;
-    int src_stride = color_info->bmiHeader.biWidth, x0, y0, x1, y1, w, h, y;
-    ARect area;
+    int src_stride = color_info->bmiHeader.biWidth, x0, y0, x1, y1, y;
 
     pthread_mutex_lock( &window_mutex );
-    window = main_window;
-    if (window) ANativeWindow_acquire( window );
-    pthread_mutex_unlock( &window_mutex );
-    if (!window) return TRUE;
+    if (!shadow) goto done;
 
     /* dirty (surface coordinates) -> screen, clipped to the display */
     x0 = max( 0, surface->origin_x + dirty->left );
     y0 = max( 0, surface->origin_y + dirty->top );
-    x1 = min( android_display.width, surface->origin_x + dirty->right );
-    y1 = min( android_display.height, surface->origin_y + dirty->bottom );
+    x1 = min( shadow_w, surface->origin_x + dirty->right );
+    y1 = min( shadow_h, surface->origin_y + dirty->bottom );
     if (x1 <= x0 || y1 <= y0) goto done;
 
-    if (!format_set)
+    for (y = y0; y < y1; y++)
     {
-        ANativeWindow_setBuffersGeometry( window, 0, 0, WINDOW_FORMAT_RGBA_8888 );
-        format_set = TRUE;
-    }
-    area.left = x0; area.top = y0; area.right = x1; area.bottom = y1;
-    if (ANativeWindow_lock( window, &buffer, &area ))
-    {
-        WARN( "ANativeWindow_lock failed (surface owned by GL/Vulkan?)\n" );
-        goto done;
-    }
-    w = x1 - x0;
-    h = y1 - y0;
-    for (y = 0; y < h; y++)
-    {
-        const UINT *src = (const UINT *)color_bits + (y0 - surface->origin_y + y) * src_stride + (x0 - surface->origin_x);
-        UINT *dst = (UINT *)buffer.bits + (y0 + y) * buffer.stride + x0;
+        const UINT *src = (const UINT *)color_bits + (y - surface->origin_y) * src_stride + (x0 - surface->origin_x);
+        UINT *dst = shadow + y * shadow_w + x0;
         int x;
-        for (x = 0; x < w; x++)
+        for (x = 0; x < x1 - x0; x++)
         {
             UINT p = src[x];   /* 0xAARRGGBB in memory BGRA */
             dst[x] = 0xff000000 | (p & 0x0000ff00) | ((p & 0x00ff0000) >> 16) | ((p & 0x000000ff) << 16);
         }
     }
-    ANativeWindow_unlockAndPost( window );
+    present_area( x0, y0, x1, y1 );
 done:
-    ANativeWindow_release( window );
+    pthread_mutex_unlock( &window_mutex );
     return TRUE;
 }
 
