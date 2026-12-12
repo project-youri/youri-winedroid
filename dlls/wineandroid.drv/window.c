@@ -296,6 +296,21 @@ BOOL ANDROID_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_r
     return TRUE;
 }
 
+/***********************************************************************
+ *           ANDROID_HasWindowManager
+ *
+ * There is no window manager and the Android app already has its own title bar. Answering "steamcompmgr"
+ * (gamescope) turns on Wine's undecorated mode for that case: no caption and no frame, maximised windows
+ * fill the display, minimise is ignored. WINEANDROID_FRAMES=1 brings the Windows frames back.
+ */
+BOOL ANDROID_HasWindowManager( const char *name )
+{
+    static int frames = -1;
+
+    if (frames == -1) frames = getenv( "WINEANDROID_FRAMES" ) && getenv( "WINEANDROID_FRAMES" )[0] == '1';
+    return !frames && !strcmp( name, "steamcompmgr" );
+}
+
 void ANDROID_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                const struct window_rects *new_rects, struct window_surface *surface )
 {

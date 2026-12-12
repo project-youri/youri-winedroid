@@ -34,6 +34,7 @@ static const struct user_driver_funcs androiddrv_funcs =
     .pUpdateDisplayDevices = ANDROID_UpdateDisplayDevices,
     .pCreateWindowSurface = ANDROID_CreateWindowSurface,
     .pWindowPosChanged = ANDROID_WindowPosChanged,
+    .pHasWindowManager = ANDROID_HasWindowManager,
     .pOpenGLInit = ANDROID_OpenGLInit,
     .pVulkanInit = ANDROID_VulkanInit,
 };

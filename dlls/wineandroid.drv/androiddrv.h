@@ -55,6 +55,7 @@ extern UINT ANDROID_OpenGLInit( UINT version, const struct opengl_funcs *funcs,
                                 const struct opengl_driver_funcs **driver_funcs );
 
 extern BOOL ANDROID_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **window_surface );
+extern BOOL ANDROID_HasWindowManager( const char *name );
 extern void ANDROID_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                       const struct window_rects *new_rects, struct window_surface *surface );
 extern UINT ANDROID_UpdateDisplayDevices( const struct gdi_device_manager *device_manager, void *param );
