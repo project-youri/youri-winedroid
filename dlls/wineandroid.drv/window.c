@@ -215,6 +215,7 @@ struct android_window_surface
 {
     struct window_surface header;
     int origin_x, origin_y;   /* screen position of the surface rect */
+    RECT last;                /* where the window was on screen the last time */
 };
 
 static struct android_window_surface *get_android_surface( struct window_surface *surface )
@@ -290,6 +291,7 @@ BOOL ANDROID_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_r
 
     *window_surface = window_surface_create( sizeof(struct android_window_surface), &android_window_surface_funcs,
                                              hwnd, surface_rect, info, 0 );
+    memset( &get_android_surface( *window_surface )->last, 0, sizeof(RECT) );
     if (previous) window_surface_release( previous );
     return TRUE;
 }
@@ -297,11 +299,32 @@ BOOL ANDROID_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_r
 void ANDROID_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                const struct window_rects *new_rects, struct window_surface *surface )
 {
+    RECT old = {0}, r;
+    BOOL have_old = FALSE, moved = FALSE;
+
     TRACE( "hwnd %p %s surface %p\n", hwnd, debugstr_window_rects( new_rects ), surface );
-    if (!surface || surface->funcs != &android_window_surface_funcs) return;
-    window_surface_lock( surface );
-    get_android_surface( surface )->origin_x = new_rects->visible.left;
-    get_android_surface( surface )->origin_y = new_rects->visible.top;
-    window_surface_unlock( surface );
-    window_surface_flush( surface );
+    if (surface && surface->funcs == &android_window_surface_funcs)
+    {
+        struct android_window_surface *s = get_android_surface( surface );
+
+        window_surface_lock( surface );
+        old = s->last;
+        have_old = old.right > old.left && old.bottom > old.top;
+        s->origin_x = new_rects->visible.left;
+        s->origin_y = new_rects->visible.top;
+        s->last = new_rects->visible;
+        window_surface_unlock( surface );
+        window_surface_flush( surface );
+        moved = have_old && (old.left != new_rects->visible.left || old.top != new_rects->visible.top ||
+                             old.right != new_rects->visible.right || old.bottom != new_rects->visible.bottom);
+    }
+
+    /* The screen is one framebuffer, there is no window manager to expose what a window used to cover:
+     * when a top-level window goes away or moves, make everything under its old place repaint. */
+    if (((swp_flags & SWP_HIDEWINDOW) || moved) && NtUserGetAncestor( hwnd, GA_PARENT ) == NtUserGetDesktopWindow())
+    {
+        if (have_old) r = old;
+        else { r.left = r.top = 0; r.right = android_display.width; r.bottom = android_display.height; }
+        NtUserRedrawWindow( NtUserGetDesktopWindow(), &r, 0, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME );
+    }
 }
