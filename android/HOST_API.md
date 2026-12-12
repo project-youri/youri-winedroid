@@ -16,8 +16,9 @@ these C functions directly (JNI → `dlsym`). All are in `wineandroid.so`.
   (keep identical to `host/app/src/main/cpp/youri_fb.h`): a 4096-byte header
   (`magic` "YFB1", `width`, `height`, spinlocked dirty rect `dx0,dy0,dx1,dy1`) followed
   by RGBA pixels, top-down, stride = width * 4.
-- Wine writes pixels and marks the dirty rectangle, then signals the eventfd; the
-  host's GPU compositor shows it. No `ANativeWindow_lock` is involved.
+- Wine holds `lock` while copying pixels and updating the rectangle, then signals the
+  eventfd; the host's GPU compositor copies those rows under the same lock (whole frames,
+  never torn) and presents them. No `ANativeWindow_lock` is involved.
 - `WINEANDROID_DISPLAY="<width>x<height>"` gives the display size to processes that do
   not have the Surface. Without `WINEANDROID_FB` the host is too old and nothing is shown.
 
