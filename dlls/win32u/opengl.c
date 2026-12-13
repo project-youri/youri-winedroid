@@ -1479,7 +1479,9 @@ static BOOL egl_init( const struct opengl_driver_funcs **driver_funcs )
         ERR( "Failed to find required extension %s\n", #ext );  \
         goto failed;                                            \
     }
-    CHECK_EXTENSION( EGL_KHR_client_get_all_proc_addresses );
+    /* Android does not list EGL_KHR_client_get_all_proc_addresses but eglGetProcAddress works for every function */
+    if (!has_extension( extensions, "EGL_KHR_client_get_all_proc_addresses" ))
+        TRACE( "EGL_KHR_client_get_all_proc_addresses is not there, going on without it\n" );
     CHECK_EXTENSION( EGL_EXT_platform_base );
 #undef CHECK_EXTENSION
 

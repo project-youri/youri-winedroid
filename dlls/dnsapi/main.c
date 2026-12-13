@@ -41,7 +41,7 @@ BOOL WINAPI DllMain( HINSTANCE hinst, DWORD reason, LPVOID reserved )
     case DLL_PROCESS_ATTACH:
         DisableThreadLibraryCalls( hinst );
         if (__wine_init_unix_call())
-            ERR( "No libresolv support, expect problems\n" );
+            TRACE( "No libresolv support (normal on Android)\n" );
         break;
     case DLL_PROCESS_DETACH:
         break;

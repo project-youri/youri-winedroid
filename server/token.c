@@ -221,11 +221,7 @@ void init_user_sid(void)
     FILE *f;
 
     f = fopen( "/etc/machine-id", "r" );
-    if (!f)
-    {
-        fprintf( stderr, "Failed to open /etc/machine-id, error %s.\n", strerror( errno ));
-        return;
-    }
+    if (!f) return;   /* Android has no /etc/machine-id: the default user SID stays */
 
     n = fread( machine_id, sizeof(*machine_id), 16, f );
     fclose(f);
