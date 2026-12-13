@@ -143,7 +143,7 @@ static int slot_alloc( HWND hwnd, int w, int h, uint32_t *gen )
             n->x = n->y = 0;
             n->off = (uint32_t)cand;
             n->dy0 = n->dy1 = 0;
-            n->z = (fb->zcounter += 2);
+            n->z = (1 << 20) + (fb->zcounter += 2);   /* in front until update_z_order() puts it where Wine has it */
             n->hwnd = (UINT_PTR)hwnd;
             *gen = n->gen;
         }
