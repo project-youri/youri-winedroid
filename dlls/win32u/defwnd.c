@@ -178,6 +178,24 @@ BOOL draw_rect_edge( HDC hdc, RECT *rc, UINT type, UINT flags, UINT width )
     if (rb_inner != -1) rbi_brush = get_sys_color_brush( rb_inner );
     if (rb_outer != -1) rbo_brush = get_sys_color_brush( rb_outer );
 
+    /* Windows 11 look: one flat line instead of the 3D bevel (frames, menus, client edges) */
+    {
+        BOOL raised = (type & (BDR_RAISEDOUTER | BDR_RAISEDINNER)) != 0;
+        BOOL sunken = (type & (BDR_SUNKENOUTER | BDR_SUNKENINNER)) != 0;
+
+        if (!(flags & (BF_MONO | BF_FLAT)) && (raised || sunken) &&
+            (type & BDR_INNER) != BDR_INNER && (type & BDR_OUTER) != BDR_OUTER)
+        {
+            HBRUSH line = get_sys_color_brush( (!raised && sunken) ? COLOR_BTNSHADOW : COLOR_WINDOWFRAME );
+
+            if (flags & BF_TOP)    { rect = inner_rect; rect.bottom = rect.top + width; fill_rect( hdc, &rect, line ); }
+            if (flags & BF_LEFT)   { rect = inner_rect; rect.right = rect.left + width; fill_rect( hdc, &rect, line ); }
+            if (flags & BF_BOTTOM) { rect = inner_rect; rect.top = rect.bottom - width; fill_rect( hdc, &rect, line ); }
+            if (flags & BF_RIGHT)  { rect = inner_rect; rect.left = rect.right - width; fill_rect( hdc, &rect, line ); }
+            goto adjust;
+        }
+    }
+
     /* Draw the outer edge */
     if (flags & BF_TOP)
     {
@@ -230,6 +248,7 @@ BOOL draw_rect_edge( HDC hdc, RECT *rc, UINT type, UINT flags, UINT width )
         fill_rect( hdc, &rect, rbi_brush );
     }
 
+adjust:
     if (((flags & BF_MIDDLE) && retval) || (flags & BF_ADJUST))
     {
         int add = (ltrb_inner_mono[type & (BDR_INNER|BDR_OUTER)] != -1 ? width : 0)
