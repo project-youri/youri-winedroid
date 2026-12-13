@@ -198,6 +198,14 @@ static void send_button( int button, BOOL down )
 static int primary_pointer = -1;
 static int secondary_pointer = -1;
 
+/* A text caret exists while a text field has the focus: tell the host to show or hide the soft keyboard. */
+static void update_kbd_state( void )
+{
+    GUITHREADINFO info = { sizeof(info) };
+
+    if (NtUserGetGUIThreadInfo( 0, &info )) android_set_kbd( info.hwndCaret != 0 );
+}
+
 static void handle_touch( const struct android_input_event *e )
 {
     switch (e->a)
@@ -226,6 +234,7 @@ static void handle_touch( const struct android_input_event *e )
             send_button( 0, FALSE );
             if (secondary_pointer >= 0) send_button( 1, FALSE );
             primary_pointer = secondary_pointer = -1;
+            update_kbd_state();
         }
         else if (e->b == secondary_pointer)
         {
@@ -341,6 +350,7 @@ static void send_unicode_unit( WORD unit )
 
 static void handle_text( int cp )
 {
+    if (cp == -1) { update_kbd_state(); return; }   /* only look at the caret */
     if (cp == '\n') { handle_key( AKEYCODE_ENTER, TRUE ); handle_key( AKEYCODE_ENTER, FALSE ); return; }
     if (cp < 0 || cp > 0x10ffff) return;
     if (cp >= 0x10000)   /* UTF-16 surrogate pair */

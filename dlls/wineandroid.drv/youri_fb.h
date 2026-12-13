@@ -35,5 +35,6 @@ struct youri_fb_header
     uint32_t changes;                     /* grows with every change the compositor must draw */
     int64_t  zcounter;
     struct youri_window win[YOURI_MAX_WINDOWS];
+    uint32_t kbd;                         /* 1 while a text caret exists: the host shows the soft keyboard */
 };
 #endif

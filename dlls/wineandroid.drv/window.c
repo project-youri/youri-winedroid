@@ -69,6 +69,12 @@ unsigned int wine_android_frame_count(void)
 /* The screen: window slots and pixel buffers in shared memory, written by every Wine process and drawn by the
  * host app's GPU compositor. WINEANDROID_FB = "fd,eventfd,size", inherited from the host through exec(). */
 static struct youri_fb_header *fb;
+
+/* The host shows the soft keyboard while this is 1 (a text caret exists) */
+void android_set_kbd( int want )
+{
+    if (fb) __atomic_store_n( &fb->kbd, want ? 1 : 0, __ATOMIC_RELEASE );
+}
 static unsigned char *fb_arena;
 static int fb_event = -1;
 static pthread_once_t fb_once = PTHREAD_ONCE_INIT;
