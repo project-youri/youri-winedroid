@@ -5987,6 +5987,18 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
     {
         win->dwStyle |= WS_CLIPSIBLINGS;
         if (!(win->dwStyle & WS_POPUP)) win->dwStyle |= WS_CAPTION;
+
+        /* Android: no title text and no close/minimize/maximize buttons, but the menu bar stays.
+         * Plain border instead of the caption; main windows fill the screen (there is no way to move them). */
+        if ((win->dwStyle & WS_CAPTION) == WS_CAPTION && user_driver->pHasWindowManager( "youri-nocaption" ))
+        {
+            win->dwStyle = (win->dwStyle & ~WS_CAPTION) | WS_BORDER;
+            if (!(win->dwStyle & (WS_POPUP | WS_CHILD)) && (win->dwStyle & (WS_THICKFRAME | WS_MAXIMIZEBOX)))
+            {
+                win->dwStyle |= WS_MAXIMIZE;
+                cs.style |= WS_MAXIMIZE;
+            }
+        }
     }
 
     win->dwExStyle = cs.dwExStyle;
