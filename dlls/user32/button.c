@@ -741,14 +741,15 @@ static void PB_Paint( HWND hwnd, HDC hDC, UINT action )
 
     hrgn = set_control_clipping( hDC, &rc );
 
-    hOldPen = SelectObject(hDC, SYSCOLOR_GetPen(COLOR_WINDOWFRAME));
+    /* Windows 11 look: the default button has a thin accent coloured rounded frame */
+    hOldPen = SelectObject(hDC, SYSCOLOR_GetPen(get_button_type(style) == BS_DEFPUSHBUTTON ? COLOR_HIGHLIGHT : COLOR_WINDOWFRAME));
     hOldBrush = SelectObject(hDC,GetSysColorBrush(COLOR_BTNFACE));
     oldBkMode = SetBkMode(hDC, TRANSPARENT);
 
     if (get_button_type(style) == BS_DEFPUSHBUTTON)
     {
         if (action != ODA_FOCUS)
-            Rectangle(hDC, rc.left, rc.top, rc.right, rc.bottom);
+            RoundRect(hDC, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
 	InflateRect( &rc, -1, -1 );
     }
 
@@ -789,11 +790,7 @@ static void PB_Paint( HWND hwnd, HDC hDC, UINT action )
     SetTextColor( hDC, oldTxtColor );
 
 draw_focus:
-    if (action == ODA_FOCUS || (state & BST_FOCUS))
-    {
-        InflateRect( &rc, -2, -2 );
-        DrawFocusRect( hDC, &rc );
-    }
+    /* no dotted focus rectangle on push buttons: there is no keyboard focus ring in the Windows 11 look */
 
  cleanup:
     SelectObject( hDC, hOldPen );

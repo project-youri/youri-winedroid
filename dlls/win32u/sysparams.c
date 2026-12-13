@@ -7001,6 +7001,7 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
         break;
     case SPI_GETFLATMENU:
         ret = get_entry( &entry_FLATMENU, val, ptr );
+        if (ret && ptr) *(BOOL *)ptr = TRUE;   /* always the flat Windows 11 style menus */
         break;
     case SPI_SETFLATMENU:
         ret = set_entry( &entry_FLATMENU, val, ptr, winini );

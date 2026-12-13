@@ -2428,7 +2428,7 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
             if (item->fState & MF_GRAYED)
                 NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, get_sys_color( COLOR_GRAYTEXT ), NULL );
             else
-                NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, get_sys_color( COLOR_HIGHLIGHTTEXT ), NULL );
+                NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, get_sys_color( flat_menu ? COLOR_MENUTEXT : COLOR_HIGHLIGHTTEXT ), NULL );   /* flat: light highlight, dark text */
             NtGdiGetAndSetDCDword( hdc, NtGdiSetBkColor, get_sys_color( COLOR_HIGHLIGHT ), NULL );
         }
     }
