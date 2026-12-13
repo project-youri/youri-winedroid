@@ -110,7 +110,7 @@ static void fb_wake(void)
 }
 
 /* Gives a window a slot and a buffer of w x h pixels in the arena (first fit). Returns -1 when there is no room. */
-static int slot_alloc( HWND hwnd, int w, int h )
+static int slot_alloc( HWND hwnd, int w, int h, uint32_t *gen )
 {
     uint64_t bytes = ((uint64_t)w * h * 4 + 4095) & ~4095ull, cand = 0;
     int i, j, slot = -1, moved;
@@ -145,6 +145,7 @@ static int slot_alloc( HWND hwnd, int w, int h )
             n->dy0 = n->dy1 = 0;
             n->z = (fb->zcounter += 2);
             n->hwnd = (UINT_PTR)hwnd;
+            *gen = n->gen;
         }
         else slot = -1;
     }
@@ -154,12 +155,15 @@ static int slot_alloc( HWND hwnd, int w, int h )
     return slot;
 }
 
-static void slot_free( int slot )
+static void slot_free( int slot, uint32_t gen )
 {
     if (!fb || slot < 0) return;
     fb_lock();
-    fb->win[slot].state = YOURI_WIN_FREE;
-    fb->win[slot].w = fb->win[slot].h = 0;
+    if (fb->win[slot].gen == gen)   /* never free a slot that was handed to another window meanwhile */
+    {
+        fb->win[slot].state = YOURI_WIN_FREE;
+        fb->win[slot].w = fb->win[slot].h = 0;
+    }
     fb_unlock();
     fb_wake();
 }
@@ -267,6 +271,7 @@ struct android_window_surface
 {
     struct window_surface header;
     int slot;                 /* window slot in the shared screen, -1 when there is none */
+    uint32_t gen;             /* generation of the slot when we got it */
     int origin_x, origin_y;   /* screen position of the surface rect */
     int vis_w, vis_h;         /* size of the window inside the (padded) surface */
     BOOL hidden;              /* the window was hidden but kept its surface */
@@ -290,11 +295,19 @@ static void surface_publish( struct android_window_surface *s )
     if (!fb || s->slot < 0) return;
     w = &fb->win[s->slot];
     fb_lock();
+    if (w->gen != s->gen) { fb_unlock(); return; }   /* the slot is not ours any more */
     w->x = s->origin_x;
     w->y = s->origin_y;
     w->vw = s->vis_w;
     w->vh = s->vis_h;
     w->state = (s->painted && !s->hidden) ? YOURI_WIN_VISIBLE : YOURI_WIN_HIDDEN;
+    if (w->state == YOURI_WIN_VISIBLE)   /* a window has one picture: an older buffer of it must not stay on screen */
+    {
+        int i;
+        for (i = 0; i < YOURI_MAX_WINDOWS; i++)
+            if (i != s->slot && fb->win[i].state == YOURI_WIN_VISIBLE && fb->win[i].hwnd == w->hwnd)
+                fb->win[i].state = YOURI_WIN_HIDDEN;
+    }
     fb_unlock();
     fb_wake();
 }
@@ -309,7 +322,7 @@ static BOOL android_surface_flush( struct window_surface *window_surface, const 
 
     if (!fb || surface->slot < 0) return TRUE;
     win = &fb->win[surface->slot];
-    if ((int)win->w != w || (int)win->h != h) return TRUE;   /* a stale surface of a window that was resized */
+    if (win->gen != surface->gen || (int)win->w != w || (int)win->h != h) return TRUE;   /* a stale surface of a window that was resized */
 
     y0 = max( 0, dirty->top );
     y1 = min( h, dirty->bottom );
@@ -332,7 +345,8 @@ static BOOL android_surface_flush( struct window_surface *window_surface, const 
 
 static void android_surface_destroy( struct window_surface *window_surface )
 {
-    slot_free( get_android_surface( window_surface )->slot );
+    struct android_window_surface *s = get_android_surface( window_surface );
+    slot_free( s->slot, s->gen );
 }
 
 static const struct window_surface_funcs android_window_surface_funcs =
@@ -365,7 +379,7 @@ BOOL ANDROID_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_r
     *window_surface = window_surface_create( sizeof(struct android_window_surface), &android_window_surface_funcs,
                                              hwnd, surface_rect, info, 0 );
     s = get_android_surface( *window_surface );
-    s->slot = slot_alloc( hwnd, surface_rect->right, surface_rect->bottom );
+    s->slot = slot_alloc( hwnd, surface_rect->right, surface_rect->bottom, &s->gen );
     s->origin_x = s->origin_y = 0;
     s->vis_w = s->vis_h = 0;   /* unknown until the first position change: not drawn before */
     s->hidden = s->painted = FALSE;
@@ -388,11 +402,55 @@ BOOL ANDROID_HasWindowManager( const char *name )
     return !frames && !strcmp( name, "steamcompmgr" );
 }
 
+/* Stacking order: ask Wine, which keeps the order of all top-level windows of all processes. */
+static void update_z_order(void)
+{
+    HWND list[256];
+    int count = 0, i, j;
+    HWND hwnd = NtUserGetWindowRelative( NtUserGetDesktopWindow(), GW_CHILD );
+
+    while (hwnd && count < 256)
+    {
+        list[count++] = hwnd;
+        hwnd = NtUserGetWindowRelative( hwnd, GW_HWNDNEXT );
+    }
+
+    fb_lock();
+    for (i = 0; i < YOURI_MAX_WINDOWS; i++)
+    {
+        if (fb->win[i].state == YOURI_WIN_FREE) continue;
+        for (j = 0; j < count; j++)
+            if (fb->win[i].hwnd == (UINT_PTR)list[j]) { fb->win[i].z = (int64_t)(count - j) * 2; break; }
+    }
+    fb_unlock();
+    fb_wake();
+}
+
+static void hide_hwnd_slots( HWND hwnd )
+{
+    int i, changed = 0;
+
+    fb_lock();
+    for (i = 0; i < YOURI_MAX_WINDOWS; i++)
+        if (fb->win[i].state == YOURI_WIN_VISIBLE && fb->win[i].hwnd == (UINT_PTR)hwnd)
+        {
+            fb->win[i].state = YOURI_WIN_HIDDEN;
+            changed = 1;
+        }
+    fb_unlock();
+    if (changed) fb_wake();
+}
+
 void ANDROID_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                const struct window_rects *new_rects, struct window_surface *surface )
 {
     TRACE( "hwnd %p %s surface %p\n", hwnd, debugstr_window_rects( new_rects ), surface );
-    if (!surface || surface->funcs != &android_window_surface_funcs || !fb) return;
+    if (!fb) return;
+    if (!surface || surface->funcs != &android_window_surface_funcs)
+    {
+        hide_hwnd_slots( hwnd );   /* hidden or without a surface of ours: nothing of it may stay on screen */
+        return;
+    }
 
     {
         struct android_window_surface *s = get_android_surface( surface );
@@ -405,26 +463,7 @@ void ANDROID_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UI
         if (swp_flags & SWP_HIDEWINDOW) s->hidden = TRUE;
         if (swp_flags & SWP_SHOWWINDOW) s->hidden = FALSE;
 
-        /* stacking order: the compositor draws higher z in front */
-        if (!(swp_flags & SWP_NOZORDER))
-        {
-            struct youri_window *w = &fb->win[s->slot];
-            int i;
-
-            fb_lock();
-            if (insert_after == HWND_TOP || insert_after == HWND_TOPMOST) w->z = (fb->zcounter += 2);
-            else if (insert_after == HWND_BOTTOM) w->z = (fb->zcounter += 2) - (1ll << 40) * 2;   /* far below all */
-            else if (insert_after != HWND_NOTOPMOST)
-            {
-                for (i = 0; i < YOURI_MAX_WINDOWS; i++)
-                    if (fb->win[i].state != YOURI_WIN_FREE && fb->win[i].hwnd == (UINT_PTR)insert_after)
-                    {
-                        w->z = fb->win[i].z - 1;   /* right behind the window it is inserted after */
-                        break;
-                    }
-            }
-            fb_unlock();
-        }
+        if (!(swp_flags & SWP_NOZORDER) || (swp_flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW))) update_z_order();
         surface_publish( s );
     }
 }
