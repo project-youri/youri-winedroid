@@ -93,13 +93,9 @@ static void SCROLL_DrawInterior( HWND hwnd, HDC hdc, INT nBar,
          * we better use 0x55aa bitmap brush to make scrollbar's background
          * look different from the window background.
          */
-        if (bk == GetSysColor( COLOR_WINDOW ))
-            hBrush = SYSCOLOR_Get55AABrush();
-        else
-        {
-            hBrush = GetSysColorBrush( COLOR_SCROLLBAR );
-            UnrealizeObject( hBrush );
-        }
+        (void)bk;   /* Windows 11 look: a plain light track, never the dithered pattern */
+        hBrush = GetSysColorBrush( COLOR_SCROLLBAR );
+        UnrealizeObject( hBrush );
     }
 
     hSavePen = SelectObject( hdc, SYSCOLOR_GetPen(COLOR_WINDOWFRAME) );
@@ -157,9 +153,17 @@ static void SCROLL_DrawInterior( HWND hwnd, HDC hdc, INT nBar,
 
       /* Draw the thumb */
 
-    SelectObject( hdc, GetSysColorBrush(COLOR_BTNFACE) );
-    Rectangle( hdc, r.left+1, r.top+1, r.right-1, r.bottom-1 );
-    DrawEdge( hdc, &r, EDGE_RAISED, BF_RECT );
+    /* slim rounded grey thumb, narrower than the track */
+    {
+        HPEN thumb_pen = CreatePen( PS_SOLID, 1, GetSysColor( COLOR_BTNSHADOW ));
+        HGDIOBJ old_pen2 = SelectObject( hdc, thumb_pen );
+        HGDIOBJ old_brush2 = SelectObject( hdc, GetSysColorBrush( COLOR_BTNSHADOW ));
+        if (vertical) RoundRect( hdc, r.left + 3, r.top + 1, r.right - 3, r.bottom - 1, 6, 6 );
+        else RoundRect( hdc, r.left + 1, r.top + 3, r.right - 1, r.bottom - 3, 6, 6 );
+        SelectObject( hdc, old_brush2 );
+        SelectObject( hdc, old_pen2 );
+        DeleteObject( thumb_pen );
+    }
 
     /* cleanup */
     SelectObject( hdc, hSavePen );
