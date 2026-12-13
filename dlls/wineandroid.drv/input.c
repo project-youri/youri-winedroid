@@ -50,12 +50,13 @@ enum android_event_type
     EVENT_BUTTON,
     EVENT_KEY,
     EVENT_SCROLL,
+    EVENT_TEXT,
 };
 
 struct android_input_event
 {
     enum android_event_type type;
-    int a;          /* touch: action, button: button, key: keycode */
+    int a;          /* touch: action, button: button, key: keycode, text: code point */
     int b;          /* touch: pointer id, button/key: down */
     float x, y;     /* touch/button: position, scroll: dx,dy */
 };
@@ -142,6 +143,14 @@ __attribute__((visibility("default")))
 void wine_android_input_key( int android_keycode, int down )
 {
     struct android_input_event event = { EVENT_KEY, android_keycode, down, 0, 0 };
+    push_event( &event );
+}
+
+/* A typed character (soft keyboard, any language): sent as Unicode input, not as a key. */
+__attribute__((visibility("default")))
+void wine_android_input_text( int codepoint )
+{
+    struct android_input_event event = { EVENT_TEXT, codepoint, 0, 0, 0 };
     push_event( &event );
 }
 
@@ -319,6 +328,30 @@ static void handle_key( int keycode, BOOL down )
     NtUserSendHardwareInput( 0, 0, &input, 0 );
 }
 
+static void send_unicode_unit( WORD unit )
+{
+    INPUT input = {.type = INPUT_KEYBOARD};
+
+    input.ki.wScan = unit;
+    input.ki.dwFlags = KEYEVENTF_UNICODE;
+    NtUserSendHardwareInput( 0, 0, &input, 0 );
+    input.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+    NtUserSendHardwareInput( 0, 0, &input, 0 );
+}
+
+static void handle_text( int cp )
+{
+    if (cp == '\n') { handle_key( AKEYCODE_ENTER, TRUE ); handle_key( AKEYCODE_ENTER, FALSE ); return; }
+    if (cp < 0 || cp > 0x10ffff) return;
+    if (cp >= 0x10000)   /* UTF-16 surrogate pair */
+    {
+        cp -= 0x10000;
+        send_unicode_unit( 0xd800 + (cp >> 10) );
+        send_unicode_unit( 0xdc00 + (cp & 0x3ff) );
+    }
+    else send_unicode_unit( cp );
+}
+
 static void handle_event( const struct android_input_event *e )
 {
     switch (e->type)
@@ -332,6 +365,9 @@ static void handle_event( const struct android_input_event *e )
         break;
     case EVENT_KEY:
         handle_key( e->a, e->b );
+        break;
+    case EVENT_TEXT:
+        handle_text( e->a );
         break;
     case EVENT_SCROLL:
         if (e->y) send_mouse( MOUSEEVENTF_WHEEL, 0, 0, (int)(e->y * WHEEL_DELTA) );
