@@ -1529,7 +1529,7 @@ static void install_root_pnp_devices(void)
     {
         /* no winebth: there is no BlueZ on Android and the driver cannot load */
         {"root\\wine\\winebus", "root\\winebus\0", "C:\\windows\\inf\\winebus.inf"},
-        {"root\\wine\\wineusb", "root\\wineusb\0", "C:\\windows\\inf\\wineusb.inf"},
+        /* no wineusb either: the driver is not built for Android */
     };
     SP_DEVINFO_DATA device = {sizeof(device)};
     unsigned int i;

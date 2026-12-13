@@ -1482,7 +1482,9 @@ static BOOL egl_init( const struct opengl_driver_funcs **driver_funcs )
     /* Android does not list EGL_KHR_client_get_all_proc_addresses but eglGetProcAddress works for every function */
     if (!has_extension( extensions, "EGL_KHR_client_get_all_proc_addresses" ))
         TRACE( "EGL_KHR_client_get_all_proc_addresses is not there, going on without it\n" );
-    CHECK_EXTENSION( EGL_EXT_platform_base );
+    /* eglGetPlatformDisplay is core in EGL 1.5, so Android drivers may not list EGL_EXT_platform_base: a missing symbol is caught below */
+    if (!has_extension( extensions, "EGL_EXT_platform_base" ))
+        TRACE( "EGL_EXT_platform_base is not listed, going on without it\n" );
 #undef CHECK_EXTENSION
 
 #define USE_GL_FUNC( func )                                                                     \
