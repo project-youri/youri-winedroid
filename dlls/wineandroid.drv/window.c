@@ -396,15 +396,11 @@ BOOL ANDROID_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_r
 /***********************************************************************
  *           ANDROID_HasWindowManager
  *
- * Answering "youri-nocaption" makes win32u drop the title text and the close/minimize/maximize buttons of
- * windows (the menu bar stays) and maximize main windows. WINEANDROID_FRAMES=1 brings the Windows frames back.
+ * Windows always keep their title bar, text and buttons.
  */
 BOOL ANDROID_HasWindowManager( const char *name )
 {
-    static int frames = -1;
-
-    if (frames == -1) frames = getenv( "WINEANDROID_FRAMES" ) && getenv( "WINEANDROID_FRAMES" )[0] == '1';
-    return !frames && !strcmp( name, "youri-nocaption" );
+    return FALSE;
 }
 
 /* Stacking order: ask Wine, which keeps the order of all top-level windows of all processes. */
