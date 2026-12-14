@@ -1301,72 +1301,12 @@ static int make_square_rect( RECT *src, RECT *dst )
    return small_diam;
 }
 
-static void draw_checked_rect( HDC dc, RECT *rect )
-{
-    if (get_sys_color( COLOR_BTNHIGHLIGHT ) == RGB( 255, 255, 255 ))
-    {
-      HBRUSH prev_brush;
-      DWORD prev_bg;
-
-      fill_rect( dc, rect, get_sys_color_brush( COLOR_BTNFACE ));
-      NtGdiGetAndSetDCDword( dc, NtGdiSetBkColor, RGB(255, 255, 255), &prev_bg );
-      prev_brush = NtGdiSelectBrush( dc, get_55aa_brush() );
-      NtGdiPatBlt( dc, rect->left, rect->top, rect->right-rect->left,
-                   rect->bottom-rect->top, 0x00fa0089 );
-      NtGdiSelectBrush( dc, prev_brush );
-      NtGdiGetAndSetDCDword( dc, NtGdiSetBkColor, prev_bg, NULL );
-    }
-    else
-    {
-        fill_rect( dc, rect, get_sys_color_brush( COLOR_BTNHIGHLIGHT ));
-    }
-}
-
-static BOOL draw_push_button( HDC dc, RECT *r, UINT flags )
-{
-    RECT rect = *r;
-    UINT edge;
-
-    if (flags & (DFCS_PUSHED | DFCS_CHECKED | DFCS_FLAT))
-        edge = EDGE_SUNKEN;
-    else
-        edge = EDGE_RAISED;
-
-    if (flags & DFCS_CHECKED)
-    {
-        if (flags & DFCS_MONO)
-            draw_rect_edge( dc, &rect, edge, BF_MONO|BF_RECT|BF_ADJUST, 1 );
-        else
-            draw_rect_edge( dc, &rect, edge, (flags & DFCS_FLAT)|BF_RECT|BF_SOFT|BF_ADJUST, 1 );
-        if (!(flags & DFCS_TRANSPARENT)) draw_checked_rect( dc, &rect );
-    }
-    else
-    {
-        if (flags & DFCS_MONO)
-        {
-            draw_rect_edge( dc, &rect, edge, BF_MONO|BF_RECT|BF_ADJUST, 1 );
-            if (!(flags & DFCS_TRANSPARENT))
-                fill_rect( dc, &rect, get_sys_color_brush( COLOR_BTNFACE ));
-        }
-        else
-        {
-            UINT edge_flags = BF_RECT | BF_SOFT | (flags & DFCS_FLAT);
-            if (!(flags & DFCS_TRANSPARENT)) edge_flags |= BF_MIDDLE;
-            draw_rect_edge( dc, r, edge, edge_flags, 1 );
-        }
-    }
-
-    /* Adjust rectangle if asked */
-    if (flags & DFCS_ADJUSTRECT) InflateRect( r, -2, -2 );
-    return TRUE;
-}
-
 static BOOL draw_frame_caption( HDC dc, RECT *r, UINT flags )
 {
     RECT rect;
     int small_diam = make_square_rect( r, &rect ) - 2;
     HFONT prev_font, font;
-    int color_idx = flags & DFCS_INACTIVE ? COLOR_BTNSHADOW : COLOR_BTNTEXT;
+    int color_idx = flags & DFCS_INACTIVE ? COLOR_INACTIVECAPTIONTEXT : COLOR_CAPTIONTEXT;
     int xc = (rect.left + rect.right) / 2;
     int yc = (rect.top + rect.bottom) / 2;
     LOGFONTW lf = { 0 };
@@ -1377,7 +1317,13 @@ static BOOL draw_frame_caption( HDC dc, RECT *r, UINT flags )
 
     static const WCHAR marlettW[] = {'M','a','r','l','e','t','t',0};
 
-    draw_push_button( dc, r, flags & 0xff00 );
+    /* flat caption buttons: no bevel, only a lighter square (red for close) while pressed */
+    if (flags & DFCS_PUSHED)
+    {
+        HBRUSH b = NtGdiCreateSolidBrush( (flags & 0xf) == DFCS_CAPTIONCLOSE ? RGB(196, 43, 28) : RGB(84, 84, 84), 0 );
+        fill_rect( dc, r, b );
+        NtGdiDeleteObjectApp( b );
+    }
 
     switch (flags & 0xf)
     {
@@ -1403,11 +1349,6 @@ static BOOL draw_frame_caption( HDC dc, RECT *r, UINT flags )
     prev_font = NtGdiSelectFont( dc, font );
     NtGdiGetTextExtentExW( dc, str, 1, 0, NULL, NULL, &size, 0 );
 
-    if (flags & DFCS_INACTIVE)
-    {
-        NtGdiGetAndSetDCDword( dc, NtGdiSetTextColor, get_sys_color(COLOR_BTNHIGHLIGHT), NULL );
-        NtGdiExtTextOutW( dc, xc-size.cx/2+1, yc-size.cy/2+1, 0, NULL, str, 1, NULL, 0 );
-    }
     NtGdiGetAndSetDCDword( dc, NtGdiSetTextColor, get_sys_color( color_idx ), NULL );
     NtGdiExtTextOutW( dc, xc-size.cx/2, yc-size.cy/2, 0, NULL, str, 1, NULL, 0 );
 
@@ -1599,11 +1540,9 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
     HPEN prev_pen;
     HMENU sys_menu;
     BOOL gradient = FALSE;
-    UINT pen_color = COLOR_3DFACE;
+    UINT pen_color = active ? COLOR_ACTIVECAPTION : COLOR_INACTIVECAPTION;  /* no light line under the bar */
     int len;
 
-    if ((ex_style & (WS_EX_STATICEDGE|WS_EX_CLIENTEDGE|WS_EX_DLGMODALFRAME)) == WS_EX_STATICEDGE)
-        pen_color = COLOR_WINDOWFRAME;
     prev_pen = NtGdiSelectPen( hdc, get_sys_color_pen( pen_color ));
     NtGdiMoveTo( hdc, r.left, r.bottom - 1, NULL );
     NtGdiLineTo( hdc, r.right, r.bottom - 1 );
