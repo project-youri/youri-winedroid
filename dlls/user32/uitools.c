@@ -487,7 +487,7 @@ static BOOL flat_edges( HDC hdc, const RECT *rc, UINT type, UINT flags, UINT wid
         HPEN pen = CreatePen( PS_SOLID, 1, GetSysColor( border_idx ));
         HGDIOBJ old_pen = SelectObject( hdc, pen );
         HGDIOBJ old_brush = SelectObject( hdc, middle ? GetSysColorBrush( fill_idx ) : GetStockObject( NULL_BRUSH ));
-        RoundRect( hdc, rc->left, rc->top, rc->right, rc->bottom, 6, 6 );
+        Rectangle( hdc, rc->left, rc->top, rc->right, rc->bottom );
         SelectObject( hdc, old_brush );
         SelectObject( hdc, old_pen );
         DeleteObject( pen );

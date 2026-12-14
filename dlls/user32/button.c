@@ -749,7 +749,7 @@ static void PB_Paint( HWND hwnd, HDC hDC, UINT action )
     if (get_button_type(style) == BS_DEFPUSHBUTTON)
     {
         if (action != ODA_FOCUS)
-            RoundRect(hDC, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
+            Rectangle( hDC, rc.left, rc.top, rc.right, rc.bottom );
 	InflateRect( &rc, -1, -1 );
     }
 
