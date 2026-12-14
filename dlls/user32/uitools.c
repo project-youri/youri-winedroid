@@ -462,51 +462,9 @@ static BOOL UITOOLS95_DrawDiagEdge(HDC hdc, LPRECT rc,
  */
 
 
-/* Flat, rounded Windows 11 look instead of the Windows 95 bevels. Returns FALSE for the cases that keep the old drawing
- * (mono, flat and the single inner/outer lines). *middle_done is set when the inside was painted too. */
-static BOOL flat_edges( HDC hdc, const RECT *rc, UINT type, UINT flags, UINT width, BOOL *middle_done )
-{
-    BOOL raised = (type & (BDR_RAISEDOUTER | BDR_RAISEDINNER)) != 0;
-    BOOL sunken = (type & (BDR_SUNKENOUTER | BDR_SUNKENINNER)) != 0;
-    BOOL etched = raised && sunken;
-    BOOL middle = (flags & BF_MIDDLE) != 0;
-    int w = rc->right - rc->left, h = rc->bottom - rc->top;
-    int border_idx, fill_idx;
-    HBRUSH border_brush;
-    RECT r;
-
-    if ((flags & (BF_MONO | BF_FLAT)) || (!raised && !sunken)) return FALSE;
-    if ((type & BDR_INNER) == BDR_INNER || (type & BDR_OUTER) == BDR_OUTER) return FALSE;
-
-    if (etched) { border_idx = COLOR_WINDOWFRAME; fill_idx = COLOR_BTNFACE; }
-    else if (sunken) { border_idx = COLOR_BTNSHADOW; fill_idx = (flags & BF_SOFT) ? COLOR_3DLIGHT : COLOR_BTNFACE; }
-    else { border_idx = COLOR_WINDOWFRAME; fill_idx = COLOR_ALTERNATEBTNFACE; }
-
-    if (!etched && (flags & BF_RECT) == BF_RECT && width == 1 && w >= 10 && h >= 10)
-    {
-        HPEN pen = CreatePen( PS_SOLID, 1, GetSysColor( border_idx ));
-        HGDIOBJ old_pen = SelectObject( hdc, pen );
-        HGDIOBJ old_brush = SelectObject( hdc, middle ? GetSysColorBrush( fill_idx ) : GetStockObject( NULL_BRUSH ));
-        Rectangle( hdc, rc->left, rc->top, rc->right, rc->bottom );
-        SelectObject( hdc, old_brush );
-        SelectObject( hdc, old_pen );
-        DeleteObject( pen );
-        if (middle) *middle_done = TRUE;
-        return TRUE;
-    }
-
-    border_brush = GetSysColorBrush( border_idx );
-    if (flags & BF_TOP)    { r = *rc; r.bottom = r.top + width; FillRect( hdc, &r, border_brush ); }
-    if (flags & BF_LEFT)   { r = *rc; r.right = r.left + width; FillRect( hdc, &r, border_brush ); }
-    if (flags & BF_BOTTOM) { r = *rc; r.top = r.bottom - width; FillRect( hdc, &r, border_brush ); }
-    if (flags & BF_RIGHT)  { r = *rc; r.left = r.right - width; FillRect( hdc, &r, border_brush ); }
-    return TRUE;
-}
-
 static BOOL UITOOLS95_DrawRectEdge(HDC hdc, LPRECT rc,
                                    UINT uType, UINT uFlags, UINT width)
 {
-    BOOL flat_middle_done = FALSE, flat_drawn = flat_edges( hdc, rc, uType, uFlags, width, &flat_middle_done );
     signed char LTInnerI, LTOuterI;
     signed char RBInnerI, RBOuterI;
     HBRUSH lti_brush, lto_brush, rbi_brush, rbo_brush;
@@ -555,8 +513,6 @@ static BOOL UITOOLS95_DrawRectEdge(HDC hdc, LPRECT rc,
     if(LTOuterI != -1) lto_brush = GetSysColorBrush(LTOuterI);
     if(RBInnerI != -1) rbi_brush = GetSysColorBrush(RBInnerI);
     if(RBOuterI != -1) rbo_brush = GetSysColorBrush(RBOuterI);
-
-    if (flat_drawn) goto adjust;
 
     /* Draw the outer edge */
     if(uFlags & BF_TOP)
@@ -610,7 +566,6 @@ static BOOL UITOOLS95_DrawRectEdge(HDC hdc, LPRECT rc,
         FillRect( hdc, &fill_rect, rbi_brush );
     }
 
-adjust:
     if( ((uFlags & BF_MIDDLE) && retval) || (uFlags & BF_ADJUST) )
     {
         int add = (LTRBInnerMono[uType & (BDR_INNER|BDR_OUTER)] != -1 ? width : 0)
@@ -621,7 +576,7 @@ adjust:
         if(uFlags & BF_TOP)    InnerRect.top    += add;
         if(uFlags & BF_BOTTOM) InnerRect.bottom -= add;
 
-        if((uFlags & BF_MIDDLE) && retval && !flat_middle_done)
+        if((uFlags & BF_MIDDLE) && retval)
 	{
             FillRect(hdc, &InnerRect, GetSysColorBrush(uFlags & BF_MONO ?
 						       COLOR_WINDOW : COLOR_BTNFACE));
