@@ -524,6 +524,7 @@ static NTSTATUS aa_timer_loop(void *args)
     struct aa_stream *s = handle_get_stream(params->stream);
     LARGE_INTEGER delay, next, now;
     int adjust;
+    unsigned int ticks = 0;
 
     pthread_mutex_lock(&s->lock);
     delay.QuadPart = -s->period_rt;
@@ -537,6 +538,12 @@ static NTSTATUS aa_timer_loop(void *args)
             if (s->flow == eRender) render_push(s);
             else capture_pull(s);
             if (s->event) NtSetEvent(s->event, NULL);
+            /* about once a second: lets a +aaudio log show whether AAudio is really consuming the data */
+            if (!(++ticks % 100))
+                TRACE("%s: state %d, read %lld, written %lld, pushed %llu, queued %u, xruns %d\n",
+                      s->flow == eRender ? "render" : "capture", (int)AAudioStream_getState(s->aa),
+                      (long long)AAudioStream_getFramesRead(s->aa), (long long)AAudioStream_getFramesWritten(s->aa),
+                      (unsigned long long)s->aa_pushed, (unsigned)s->queued, (int)AAudioStream_getXRunCount(s->aa));
         }
         pthread_mutex_unlock(&s->lock);
         NtDelayExecution(FALSE, &delay);
