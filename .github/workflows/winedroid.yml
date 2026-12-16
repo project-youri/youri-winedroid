@@ -1,11 +1,11 @@
 name: Winedroid build
 
 # This repository is a full Wine source tree (GameNative/proton-wine + our changes).
-# It does NOT build on every push. It builds only when:
-#   1. you press "Run workflow" (on main: builds and publishes a release; on another branch: build only),
-#   2. a sync PR is merged (sync.yml bumps UPSTREAM, so the push touches UPSTREAM) -> build only,
-#   3. sync.yml dispatches it on its sync/<tag> branch to test a new upstream (build only).
-# A release is published only by a manual run on main (or by publish-run.yml from a finished build).
+# It does NOT build on every push. It builds when:
+#   1. sync.yml commits a new upstream tag to main and dispatches this workflow (build + release),
+#   2. you press "Run workflow" (on main: build + release; on another branch: build only),
+#   3. a push on main touches UPSTREAM (build + release).
+# A green build on main publishes the release by itself; no pull request or approval step.
 on:
   workflow_dispatch:
   push:
@@ -106,8 +106,8 @@ jobs:
           if-no-files-found: error
 
   release:
-    # only a manual run on main publishes; a merged sync PR builds but never releases by itself
-    if: always() && needs.build.result == 'success' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    # a green build on main publishes the release by itself
+    if: always() && needs.build.result == 'success' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
     steps:
