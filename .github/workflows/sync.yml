@@ -3,7 +3,8 @@ name: Sync upstream (GameNative/proton-wine)
 # Takes the changes between the upstream tag we are based on and the newest upstream tag,
 # applies them onto OUR tree (3-way, so our own changes are kept) and opens a pull request.
 # Conflicts are left as markers and the PR is a draft (a human resolves it).
-# Clean PR: winedroid.yml builds the branch and, when green on every ABI, merges it and publishes the release by itself.
+# The PR waits for a person to merge it: winedroid.yml builds the branch as a check only, and
+# a merge only moves the pin (no release). Releases are published from a manual run on main.
 on:
   schedule: [{cron: '17 4 * * 1'}]
   workflow_dispatch:
