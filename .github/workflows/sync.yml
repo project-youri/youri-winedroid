@@ -5,7 +5,7 @@ name: Sync upstream (GameNative/proton-wine)
 # Conflicts are left as markers and the PR is a draft (a human resolves it).
 # Clean PR: winedroid.yml builds the branch and, when green on every ABI, merges it and publishes the release by itself.
 on:
-  schedule: [{cron: '17 4 * * *'}]
+  schedule: [{cron: '17 4 * * 1'}]
   workflow_dispatch:
     inputs:
       force: {description: 'Run even if the upstream tag did not change', type: boolean, default: false}
