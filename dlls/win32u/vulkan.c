@@ -39,6 +39,14 @@ WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
 
 static PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr;
 static PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr;
+
+/* Android: WINE_VULKAN_LIBRARY names a Vulkan ICD (the wrapper) to use instead of the system loader.  An ICD has
+ * no vkGetDeviceProcAddr to find at load time: it is obtained from the first instance. */
+static PFN_vkGetDeviceProcAddr icd_real_get_device_proc_addr;
+static PFN_vkVoidFunction icd_get_device_proc_addr( VkDevice device, const char *name )
+{
+    return icd_real_get_device_proc_addr ? icd_real_get_device_proc_addr( device, name ) : NULL;
+}
 static PFN_vkCreateInstance p_vkCreateInstance;
 static PFN_vkEnumerateInstanceExtensionProperties p_vkEnumerateInstanceExtensionProperties;
 
@@ -1211,6 +1219,9 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
         if ((res = callback( create_info, allocator, &host_instance, p_vkGetInstanceProcAddr, (void *)(UINT_PTR)callback_info->context ))) goto failed;
     }
     else if ((res = p_vkCreateInstance( create_info, NULL /* allocator */, &host_instance ))) goto failed;
+
+    if (p_vkGetDeviceProcAddr == (PFN_vkGetDeviceProcAddr)icd_get_device_proc_addr && !icd_real_get_device_proc_addr)
+        icd_real_get_device_proc_addr = (PFN_vkGetDeviceProcAddr)p_vkGetInstanceProcAddr( host_instance, "vkGetDeviceProcAddr" );
 
     vulkan_object_init_ptr( &instance->obj.obj, (UINT_PTR)host_instance, &client_instance->obj );
     instance->obj.p_insert_object = vulkan_instance_insert_object;
@@ -4822,7 +4833,14 @@ static void vulkan_init_once(void)
     fshack_enabled = !env || !atoi( env );
 
 #ifdef SONAME_LIBVULKAN
-    vulkan_handle = dlopen( SONAME_LIBVULKAN, RTLD_NOW );
+    const char *icd_path = getenv( "WINE_VULKAN_LIBRARY" );
+    if (icd_path && *icd_path)
+    {
+        vulkan_handle = dlopen( icd_path, RTLD_NOW | RTLD_GLOBAL );
+        if (!vulkan_handle) ERR( "Failed to load %s: %s\n", icd_path, dlerror() );
+        else ERR( "Using Vulkan library %s\n", icd_path );
+    }
+    if (!vulkan_handle) vulkan_handle = dlopen( SONAME_LIBVULKAN, RTLD_NOW );
     if (!vulkan_handle) ERR( "Failed to load %s\n", SONAME_LIBVULKAN );
 #else
     ERR( "Wine was built without Vulkan support.\n" );
@@ -4838,8 +4856,16 @@ static void vulkan_init_once(void)
         return;                                                                                    \
     }
 
+    if (!dlsym( vulkan_handle, "vkGetInstanceProcAddr" ) && dlsym( vulkan_handle, "vk_icdGetInstanceProcAddr" ))
+    {
+        p_vkGetInstanceProcAddr = dlsym( vulkan_handle, "vk_icdGetInstanceProcAddr" );
+        p_vkGetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)icd_get_device_proc_addr;
+    }
+    else
+    {
     LOAD_FUNCPTR( vkGetDeviceProcAddr );
     LOAD_FUNCPTR( vkGetInstanceProcAddr );
+    }
 #undef LOAD_FUNCPTR
 
     driver_funcs = &lazydrv_funcs;
