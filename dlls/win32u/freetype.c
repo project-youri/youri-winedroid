@@ -1480,6 +1480,7 @@ static BOOL init_freetype(void)
 {
     ft_handle = dlopen(SONAME_LIBFREETYPE, RTLD_NOW);
     if(!ft_handle) {
+        ERR( "dlopen %s failed: %s (LD_LIBRARY_PATH=%s)\n", SONAME_LIBFREETYPE, dlerror(), getenv( "LD_LIBRARY_PATH" ) );
         WINE_MESSAGE(
       "Wine cannot find the FreeType font library.  To enable Wine to\n"
       "use TrueType fonts please install a version of FreeType greater than\n"
