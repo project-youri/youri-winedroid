@@ -194,7 +194,7 @@ void wine_android_set_surface( ANativeWindow *window, int refresh_hz )
         {
             android_display.width = ANativeWindow_getWidth( window );
             android_display.height = ANativeWindow_getHeight( window );
-            if (refresh_hz > 0) android_display.refresh_hz = refresh_hz;
+            if (refresh_hz > 1) android_display.refresh_hz = refresh_hz;
         }
     }
     pthread_mutex_unlock( &window_mutex );

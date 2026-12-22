@@ -5,8 +5,9 @@ these C functions directly (JNI → `dlsym`). All are in `wineandroid.so`.
 
 ## Display
 - `void wine_android_set_surface(ANativeWindow *window, int refresh_hz)`
-  Give Wine the Surface to draw on (and the display refresh rate; 0 keeps the old
-  one). Call before the first window is created. `NULL` releases it.
+  Give Wine the Surface to draw on (and the display refresh rate; values at or
+  below 1 keep the old one; an unset rate defaults to 60 Hz). Call before the
+  first window is created. `NULL` releases it.
   Android allows one producer per window: only the first GL/Vulkan window shows.
 
 - `unsigned int wine_android_frame_count(void)`

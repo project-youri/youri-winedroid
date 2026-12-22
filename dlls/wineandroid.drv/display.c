@@ -35,6 +35,8 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(androiddrv);
 
+#define ANDROID_DEFAULT_REFRESH_HZ 60
+
 /* Placeholder until the host app reports the real Surface size. */
 struct android_display_mode android_display = { 1920, 1080, 60 };
 
@@ -49,7 +51,7 @@ static void __attribute__((constructor)) display_from_env(void)
     {
         android_display.width = w;
         android_display.height = h;
-        android_display.refresh_hz = hz;
+        android_display.refresh_hz = hz > 1 ? hz : ANDROID_DEFAULT_REFRESH_HZ;
     }
 }
 
@@ -64,8 +66,11 @@ UINT ANDROID_UpdateDisplayDevices( const struct gdi_device_manager *device_manag
     struct pci_id pci_id = {0};
     struct gdi_monitor monitor = {0};
     DEVMODEW mode = {.dmSize = sizeof(mode)};
+    int refresh_hz = android_display.refresh_hz;
 
-    TRACE( "%dx%d@%d\n", android_display.width, android_display.height, android_display.refresh_hz );
+    if (refresh_hz <= 1) refresh_hz = android_display.refresh_hz = ANDROID_DEFAULT_REFRESH_HZ;
+
+    TRACE( "%dx%d@%d\n", android_display.width, android_display.height, refresh_hz );
 
     device_manager->add_gpu( NULL, &pci_id, NULL, param );
     device_manager->add_source( "Android", state_flags, NtUserGetSystemDpiForProcess( NULL ), param );
@@ -84,7 +89,7 @@ UINT ANDROID_UpdateDisplayDevices( const struct gdi_device_manager *device_manag
     mode.dmBitsPerPel = 32;
     mode.dmPelsWidth = android_display.width;
     mode.dmPelsHeight = android_display.height;
-    mode.dmDisplayFrequency = android_display.refresh_hz;
+    mode.dmDisplayFrequency = refresh_hz;
     mode.dmPosition.x = 0;
     mode.dmPosition.y = 0;
     device_manager->add_modes( &mode, 1, &mode, param );
