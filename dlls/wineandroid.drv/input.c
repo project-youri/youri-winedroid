@@ -31,7 +31,11 @@
 #include "config.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <sys/eventfd.h>
 #include <android/keycodes.h>
@@ -395,6 +399,56 @@ static void handle_event( const struct android_input_event *e )
     }
 }
 
+/* Programs run in their own Unix processes, so the queue above only serves the host's own process.
+ * A host that sees this symbol sends events over a socket instead (WINEANDROID_INPUT=fd, one
+ * struct android_input_event per packet), which every Wine process inherits. */
+__attribute__((visibility("default")))
+const int wine_android_input_channel = 1;
+
+/* Only one process reads at a time, to keep presses and releases in order. The lock goes away
+ * with its owner, and the next waiting process takes over. */
+static BOOL lock_input_channel(void)
+{
+    const char *tmp = getenv( "TMPDIR" );
+    struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+    char path[512];
+    int fd;
+
+    snprintf( path, sizeof(path), "%s/winehost-input.lock", tmp ? tmp : "/tmp" );
+    if ((fd = open( path, O_RDWR | O_CREAT | O_CLOEXEC, 0600 )) < 0) return FALSE;
+    while (fcntl( fd, F_SETLKW, &lock ) < 0)
+    {
+        if (errno == EINTR) continue;
+        close( fd );
+        return FALSE;
+    }
+    return TRUE;   /* fd stays open: closing it would drop the lock */
+}
+
+static NTSTATUS channel_loop( int fd )
+{
+    struct android_input_event event;
+    ssize_t n;
+
+    if (!lock_input_channel()) ERR( "cannot lock the input channel: %d\n", errno );
+    ERR( "reading the host's input in unix process %d\n", getpid() );
+    for (;;)
+    {
+        n = recv( fd, &event, sizeof(event), 0 );
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0)
+        {
+            ERR( "input channel closed: %d\n", errno );
+            return STATUS_UNSUCCESSFUL;
+        }
+        do
+        {
+            if (n == sizeof(event)) push_event( &event );   /* merges consecutive moves */
+        } while ((n = recv( fd, &event, sizeof(event), MSG_DONTWAIT )) > 0);
+        while (pop_event( &event )) handle_event( &event );
+    }
+}
+
 /***********************************************************************
  *           androiddrv_unix_input_loop
  *
@@ -403,7 +457,10 @@ static void handle_event( const struct android_input_event *e )
 NTSTATUS androiddrv_unix_input_loop( void *arg )
 {
     struct android_input_event event;
+    const char *channel = getenv( "WINEANDROID_INPUT" );
     uint64_t count;
+
+    if (channel) return channel_loop( atoi( channel ) );
 
     pthread_once( &wake_once, create_wake_fd );
     if (wake_fd < 0) return STATUS_UNSUCCESSFUL;
