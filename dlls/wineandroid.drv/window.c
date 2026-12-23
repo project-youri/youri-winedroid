@@ -149,7 +149,9 @@ static int slot_alloc( HWND hwnd, int w, int h, uint32_t *gen )
             n->x = n->y = 0;
             n->off = (uint32_t)cand;
             n->dy0 = n->dy1 = 0;
-            n->z = (1 << 20) + (fb->zcounter += 2);   /* in front until update_z_order() puts it where Wine has it */
+            /* A new window is in front until update_z_order() puts it where Wine has it. The desktop
+             * window is not one of its own children, so it is never reordered: keep it at the bottom. */
+            n->z = hwnd == NtUserGetDesktopWindow() ? 0 : (1 << 20) + (fb->zcounter += 2);
             n->hwnd = (UINT_PTR)hwnd;
             *gen = n->gen;
         }
