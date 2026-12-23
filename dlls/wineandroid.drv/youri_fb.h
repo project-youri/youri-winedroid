@@ -36,5 +36,13 @@ struct youri_fb_header
     int64_t  zcounter;
     struct youri_window win[YOURI_MAX_WINDOWS];
     uint32_t kbd;                         /* 1 while a text caret exists: the host shows the soft keyboard */
+    uint32_t cursor;                      /* shape of the mouse pointer (YOURI_CURSOR_*), drawn by the host */
+};
+
+enum
+{
+    YOURI_CURSOR_ARROW, YOURI_CURSOR_NONE, YOURI_CURSOR_IBEAM, YOURI_CURSOR_WAIT, YOURI_CURSOR_CROSS,
+    YOURI_CURSOR_SIZE_NWSE, YOURI_CURSOR_SIZE_NESW, YOURI_CURSOR_SIZE_WE, YOURI_CURSOR_SIZE_NS, YOURI_CURSOR_SIZE_ALL,
+    YOURI_CURSOR_NO, YOURI_CURSOR_HAND, YOURI_CURSOR_APPSTARTING, YOURI_CURSOR_HELP, YOURI_CURSOR_UP
 };
 #endif

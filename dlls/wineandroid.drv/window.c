@@ -35,6 +35,7 @@
 #include "androiddrv.h"
 #include "youri_fb.h"
 #include "ntuser.h"
+#include "ntgdi.h"
 
 #include "wine/debug.h"
 
@@ -76,6 +77,47 @@ void android_set_kbd( int want )
     if (fb) __atomic_store_n( &fb->kbd, want ? 1 : 0, __ATOMIC_RELEASE );
 }
 static unsigned char *fb_arena;
+
+/***********************************************************************
+ *           ANDROID_SetCursor
+ *
+ * The host draws the pointer: tell it which of the system shapes Windows wants. Cursors an application
+ * made itself are not copied yet and show as the arrow.
+ */
+void ANDROID_SetCursor( HWND hwnd, HCURSOR cursor )
+{
+    static const struct { UINT id; uint32_t shape; } shapes[] =
+    {
+        { 32513, YOURI_CURSOR_IBEAM },     { 32514, YOURI_CURSOR_WAIT },      { 32515, YOURI_CURSOR_CROSS },
+        { 32516, YOURI_CURSOR_UP },        { 32642, YOURI_CURSOR_SIZE_NWSE }, { 32643, YOURI_CURSOR_SIZE_NESW },
+        { 32644, YOURI_CURSOR_SIZE_WE },   { 32645, YOURI_CURSOR_SIZE_NS },   { 32646, YOURI_CURSOR_SIZE_ALL },
+        { 32648, YOURI_CURSOR_NO },        { 32649, YOURI_CURSOR_HAND },      { 32650, YOURI_CURSOR_APPSTARTING },
+        { 32651, YOURI_CURSOR_HELP },
+    };
+    uint32_t shape = YOURI_CURSOR_ARROW;
+
+    if (!fb) return;
+    if (!cursor) shape = YOURI_CURSOR_NONE;
+    else
+    {
+        WCHAR module_name[MAX_PATH], res_name[MAX_PATH];
+        UNICODE_STRING module = { 0, sizeof(module_name), module_name };
+        UNICODE_STRING res = { 0, sizeof(res_name), res_name };
+        ICONINFO info;
+        unsigned int i;
+
+        if (NtUserGetIconInfo( cursor, &info, &module, &res, NULL, 0 ))
+        {
+            if (info.hbmColor) NtGdiDeleteObjectApp( info.hbmColor );
+            if (info.hbmMask) NtGdiDeleteObjectApp( info.hbmMask );
+            /* a numbered resource comes back with no name, its number in place of the buffer */
+            if (!res.Length)
+                for (i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++)
+                    if (LOWORD( res.Buffer ) == shapes[i].id) shape = shapes[i].shape;
+        }
+    }
+    __atomic_store_n( &fb->cursor, shape, __ATOMIC_RELEASE );
+}
 static int fb_event = -1;
 static pthread_once_t fb_once = PTHREAD_ONCE_INIT;
 

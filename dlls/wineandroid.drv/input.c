@@ -370,6 +370,15 @@ static void handle_event( const struct android_input_event *e )
         handle_touch( e );
         break;
     case EVENT_BUTTON:
+        if (e->a >= 0)
+        {
+            static int logged;
+            if (logged < 20)
+            {
+                logged++;
+                ERR( "button %d %s at %d,%d\n", e->a, e->b ? "down" : "up", (int)e->x, (int)e->y );
+            }
+        }
         move_mouse( e->x, e->y );
         send_button( e->a, e->b );
         break;

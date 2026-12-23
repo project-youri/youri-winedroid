@@ -31,6 +31,7 @@
  * (window surfaces, Vulkan, OpenGL, input) adds its entries here. */
 static const struct user_driver_funcs androiddrv_funcs =
 {
+    .pSetCursor = ANDROID_SetCursor,
     .pUpdateDisplayDevices = ANDROID_UpdateDisplayDevices,
     .pCreateWindowSurface = ANDROID_CreateWindowSurface,
     .pWindowPosChanged = ANDROID_WindowPosChanged,
