@@ -49,7 +49,7 @@ extern void android_count_frame(void);
 extern void android_set_kbd( int want );
 extern ANativeWindow *android_acquire_main_window(void);
 extern void android_release_main_window( ANativeWindow *window );
-extern struct client_surface *android_client_surface_create( HWND hwnd, ANativeWindow *window );
+extern struct client_surface *android_client_surface_create( HWND hwnd, ANativeWindow **window );
 extern UINT ANDROID_VulkanInit( UINT version, void *vulkan_handle,
                                 const struct vulkan_driver_funcs **driver_funcs );
 extern UINT ANDROID_OpenGLInit( UINT version, const struct opengl_funcs *funcs,

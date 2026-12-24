@@ -48,22 +48,16 @@ static VkResult android_vulkan_surface_create( HWND hwnd, BOOL raw, const struct
 
     TRACE( "%p %p %p %p\n", hwnd, instance, handle, client );
 
-    /* Android allows a single producer per ANativeWindow, so only the first
-     * Vulkan window gets the screen; the others cannot present. */
-    if (!(window = android_acquire_main_window())) return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
-
-    if (!(*client = android_client_surface_create( hwnd, window )))
-    {
-        android_release_main_window( window );
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    }
+    /* Android allows a single producer per ANativeWindow: without the host's presentation
+     * only the first Vulkan window gets the screen. */
+    if (!(*client = android_client_surface_create( hwnd, &window ))) return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
 
     create_info.window = window;
     res = instance->p_vkCreateAndroidSurfaceKHR( instance->host.instance, &create_info, NULL, handle );
     if (res != VK_SUCCESS)
     {
         ERR( "Failed to create the Android Vulkan surface, res=%d\n", res );
-        client_surface_release( *client );   /* releases the main window too */
+        client_surface_release( *client );   /* releases the window too */
         *client = NULL;
         return res;
     }

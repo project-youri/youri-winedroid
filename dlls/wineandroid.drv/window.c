@@ -33,6 +33,7 @@
 #include <android/native_window.h>
 
 #include "androiddrv.h"
+#include "present.h"
 #include "youri_fb.h"
 #include "ntuser.h"
 #include "ntgdi.h"
@@ -277,34 +278,78 @@ void android_release_main_window( ANativeWindow *window )
 struct android_client_surface
 {
     struct client_surface client;
-    ANativeWindow *window;
+    ANativeWindow *window;          /* the app's Surface, or NULL */
+    struct youri_present *present;  /* or an image reader of our own, shown by the host */
 };
+
+/* Tells the host where the window is. */
+static void client_surface_place( struct android_client_surface *surface )
+{
+    HWND hwnd = surface->client.hwnd;
+    POINT pt = {0, 0};
+    RECT rect = {0};
+    DWORD style;
+    UINT dpi;
+
+    if (!surface->present || !hwnd) return;
+    dpi = NtUserGetDpiForWindow( hwnd );
+    style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
+    NtUserGetClientRect( hwnd, &rect, dpi );
+    NtUserMapWindowPoints( hwnd, 0, &pt, 1, dpi );
+    youri_present_geometry( surface->present, pt.x, pt.y, rect.right - rect.left, rect.bottom - rect.top,
+                            NtUserIsWindowVisible( hwnd ) && !(style & WS_MINIMIZE) );
+}
 
 static void android_client_surface_destroy( struct client_surface *client )
 {
     struct android_client_surface *surface = CONTAINING_RECORD( client, struct android_client_surface, client );
 
+    if (surface->present) youri_present_destroy( surface->present );
     if (surface->window) android_release_main_window( surface->window );
 }
 
-static void android_client_surface_noop( struct client_surface *client ) {}
-static void android_client_surface_present( struct client_surface *client, HDC hdc ) {}
+static void android_client_surface_detach( struct client_surface *client )
+{
+    struct android_client_surface *surface = CONTAINING_RECORD( client, struct android_client_surface, client );
+
+    if (surface->present) youri_present_geometry( surface->present, 0, 0, 0, 0, FALSE );
+}
+
+static void android_client_surface_update( struct client_surface *client )
+{
+    client_surface_place( CONTAINING_RECORD( client, struct android_client_surface, client ) );
+}
+
+static void android_client_surface_present( struct client_surface *client, HDC hdc )
+{
+    client_surface_place( CONTAINING_RECORD( client, struct android_client_surface, client ) );
+}
 
 static const struct client_surface_funcs android_vulkan_client_funcs =
 {
     .destroy = android_client_surface_destroy,
-    .detach = android_client_surface_noop,
-    .update = android_client_surface_noop,
+    .detach = android_client_surface_detach,
+    .update = android_client_surface_update,
     .present = android_client_surface_present,
 };
 
-/* Takes ownership of one reference on the main window (see android_acquire_main_window). */
-struct client_surface *android_client_surface_create( HWND hwnd, ANativeWindow *window )
+/* Draws into an image reader that the host shows when it offers that (games run in processes without
+ * the app's Surface), else on the main window, of which there is only one. */
+struct client_surface *android_client_surface_create( HWND hwnd, ANativeWindow **window )
 {
     struct android_client_surface *surface;
 
     if (!(surface = client_surface_create( sizeof(*surface), &android_vulkan_client_funcs, hwnd ))) return NULL;
-    surface->window = window;
+
+    if ((surface->present = youri_present_create( android_display.width, android_display.height )))
+        *window = youri_present_window( surface->present );
+    else if ((surface->window = android_acquire_main_window()))
+        *window = surface->window;
+    else
+    {
+        client_surface_release( &surface->client );
+        return NULL;
+    }
     return &surface->client;
 }
 

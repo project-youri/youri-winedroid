@@ -9,6 +9,7 @@ SOURCES = \
 	dllmain.c \
 	input.c \
 	opengl.c \
+	present.c \
 	vulkan.c \
 	window.c \
 	version.rc
