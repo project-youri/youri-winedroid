@@ -503,7 +503,7 @@ static void attach_desktop(void)
     name.MaximumLength = name.Length + sizeof(WCHAR);
     InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, NtUserGetProcessWindowStation(), NULL );
 
-    if (!(desktop = NtUserOpenDesktop( &attr, 0, DESKTOP_ALL_ACCESS ))) return;
+    if (!(desktop = NtUserOpenDesktop( &attr, 0, GENERIC_ALL ))) return;
     if (!NtUserSetThreadDesktop( desktop )) return;
     attached = TRUE;
     ERR( "input thread moved to desktop %s\n", debugstr_w( buffer ) );
