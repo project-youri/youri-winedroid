@@ -374,6 +374,37 @@ static void handle_text( int cp )
     else send_unicode_unit( cp );
 }
 
+/* The desktop this thread sends input to, and the windows that are on it: printed once. */
+static void log_desktop_windows(void)
+{
+    static int done;
+    WCHAR desktop[64] = {0};
+    DWORD needed;
+    HWND hwnd, root = NtUserGetDesktopWindow();
+    int i;
+
+    if (done) return;
+    done = 1;
+    NtUserGetObjectInformation( NtUserGetThreadDesktop( GetCurrentThreadId() ), UOI_NAME,
+                                desktop, sizeof(desktop) - sizeof(WCHAR), &needed );
+    ERR( "input goes to desktop %s, desktop window %p, unix process %d\n",
+         debugstr_w( desktop ), root, getpid() );
+
+    hwnd = NtUserGetWindowRelative( root, GW_CHILD );
+    for (i = 0; hwnd && i < 40; i++, hwnd = NtUserGetWindowRelative( hwnd, GW_HWNDNEXT ))
+    {
+        WCHAR buffer[64] = {0};
+        UNICODE_STRING name = { 0, sizeof(buffer), buffer };
+        RECT rect = {0};
+
+        NtUserGetClassName( hwnd, FALSE, &name );
+        NtUserGetWindowRect( hwnd, &rect, 0 );
+        ERR( "  window %p %s %d,%d-%d,%d style %08x\n", hwnd, debugstr_w( buffer ),
+             (int)rect.left, (int)rect.top, (int)rect.right, (int)rect.bottom,
+             (int)NtUserGetWindowLongW( hwnd, GWL_STYLE ) );
+    }
+}
+
 /* Which window a press lands on, for the log: a taskbar that does not answer is either not there or covered. */
 static void log_click_target( int x, int y )
 {
@@ -384,6 +415,7 @@ static void log_click_target( int x, int y )
 
     if (logged >= 100) return;
     logged++;
+    log_desktop_windows();
     hwnd = NtUserWindowFromPoint( x, y );
     NtUserGetClassName( hwnd, FALSE, &name );
     ERR( "press at %d,%d on window %p %s, foreground %p, screen %ux%u\n", x, y, hwnd,
