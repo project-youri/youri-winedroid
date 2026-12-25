@@ -483,32 +483,6 @@ static BOOL lock_input_channel(void)
     return TRUE;   /* fd stays open: closing it would drop the lock */
 }
 
-/* The input thread is created before explorer switches to its virtual desktop, so it stays on the
- * old one, where no window can be hit. The host names the desktop: move there once it exists. */
-static void attach_desktop(void)
-{
-    static BOOL attached;
-    const char *env = getenv( "WINEANDROID_DESKTOP" );
-    OBJECT_ATTRIBUTES attr = {0};
-    UNICODE_STRING name;
-    WCHAR buffer[64];
-    HDESK desktop;
-    int i;
-
-    if (attached || !env || !env[0]) return;
-    for (i = 0; env[i] && i < 63; i++) buffer[i] = (unsigned char)env[i];
-    buffer[i] = 0;
-    name.Buffer = buffer;
-    name.Length = i * sizeof(WCHAR);
-    name.MaximumLength = name.Length + sizeof(WCHAR);
-    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, NtUserGetProcessWindowStation(), NULL );
-
-    if (!(desktop = NtUserOpenDesktop( &attr, 0, GENERIC_ALL ))) return;
-    if (!NtUserSetThreadDesktop( desktop )) return;
-    attached = TRUE;
-    ERR( "input thread moved to desktop %s\n", debugstr_w( buffer ) );
-}
-
 static NTSTATUS channel_loop( int fd )
 {
     struct android_input_event event;
@@ -529,7 +503,6 @@ static NTSTATUS channel_loop( int fd )
         {
             if (n == sizeof(event)) push_event( &event );   /* merges consecutive moves */
         } while ((n = recv( fd, &event, sizeof(event), MSG_DONTWAIT )) > 0);
-        attach_desktop();
         while (pop_event( &event )) handle_event( &event );
     }
 }
