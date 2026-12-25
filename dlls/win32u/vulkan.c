@@ -2292,7 +2292,9 @@ static void win32u_vkDestroySurfaceKHR( VkInstance client_instance, VkSurfaceKHR
     TRACE( "instance %p, handle 0x%s, allocator %p\n", instance, wine_dbgstr_longlong( client_surface ), allocator );
     if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
 
+    ERR( "swapchain: destroying surface of hwnd %p\n", surface->hwnd );
     instance->p_vkDestroySurfaceKHR( instance->host.instance, surface->obj.host.surface, NULL /* allocator */ );
+    ERR( "swapchain: surface destroyed\n" );
     client_surface_release( surface->client );
 
     instance->p_remove_object( instance, &surface->obj.obj );
@@ -3096,6 +3098,10 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     res = instance->p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( physical_device->host.physical_device, surface->obj.host.surface, &capabilities );
     if (res) return res;
 
+    /* surfaces and swapchains are made a few times per run: say where one of them hangs */
+    ERR( "swapchain: creating, hwnd %p, %u images asked, mode %d, old %p\n", surface->hwnd,
+         create_info->minImageCount, create_info->presentMode, old_swapchain );
+
     create_info_host.imageExtent.width = max( create_info_host.imageExtent.width, capabilities.minImageExtent.width );
     create_info_host.imageExtent.height = max( create_info_host.imageExtent.height, capabilities.minImageExtent.height );
 
@@ -3139,7 +3145,9 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
                    create_info_host.imageFormat );
     }
 
-    if ((res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain )))
+    res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain );
+    ERR( "swapchain: create returned %d\n", res );
+    if (res)
     {
         free( swapchain );
         return res;
@@ -3208,7 +3216,9 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
         free( swapchain->fs_hack_images );
     }
 
+    ERR( "swapchain: destroying %p\n", swapchain );
     device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
+    ERR( "swapchain: destroyed\n" );
     instance->p_remove_object( instance, &swapchain->obj.obj );
 
     free( swapchain );
