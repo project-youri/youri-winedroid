@@ -374,6 +374,23 @@ static void handle_text( int cp )
     else send_unicode_unit( cp );
 }
 
+/* Which window a press lands on, for the log: a taskbar that does not answer is either not there or covered. */
+static void log_click_target( int x, int y )
+{
+    static int logged;
+    WCHAR buffer[64] = {0};
+    UNICODE_STRING name = { 0, sizeof(buffer), buffer };
+    HWND hwnd;
+
+    if (logged >= 100) return;
+    logged++;
+    hwnd = NtUserWindowFromPoint( x, y );
+    NtUserGetClassName( hwnd, FALSE, &name );
+    ERR( "press at %d,%d on window %p %s, foreground %p, screen %ux%u\n", x, y, hwnd,
+         debugstr_w( buffer ), NtUserGetForegroundWindow(),
+         (int)android_display.width, (int)android_display.height );
+}
+
 static void handle_event( const struct android_input_event *e )
 {
     switch (e->type)
@@ -392,6 +409,7 @@ static void handle_event( const struct android_input_event *e )
             }
         }
         move_mouse( e->x, e->y );
+        if (e->a >= 0 && e->b) log_click_target( e->x, e->y );
         send_button( e->a, e->b );
         break;
     case EVENT_KEY:
