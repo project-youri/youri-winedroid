@@ -334,6 +334,14 @@ static void handle_key( int keycode, BOOL down )
         return;
     }
 
+    {
+        static int logged;
+        if (logged < 30)
+        {
+            logged++;
+            ERR( "key %d (scan %#x) %s, focus %p\n", keycode, scan, down ? "down" : "up", NtUserGetForegroundWindow() );
+        }
+    }
     input.ki.wScan = scan & 0xff;
     input.ki.dwFlags = KEYEVENTF_SCANCODE;
     if (scan & EXT) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
