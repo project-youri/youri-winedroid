@@ -31,11 +31,13 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -70,6 +72,7 @@ struct youri_present
     int closing, broken;
     int pending;              /* frames queued in the reader and not acquired yet */
     uint32_t next_id;
+    uint32_t returned;        /* frames the host has given back */
     struct { AImage *image; uint32_t id; } flight[MAX_IN_FLIGHT];
     struct youri_present_msg geo;
 };
@@ -174,12 +177,31 @@ static void image_available( void *context, AImageReader *reader )
     pthread_mutex_unlock( &p->lock );
 }
 
+/* One line every few seconds: a frozen picture is either the game no longer drawing ("sent" stands
+ * still with nothing held) or the host no longer giving frames back (three held). */
+static void report( struct youri_present *p, time_t *last )
+{
+    struct timespec now;
+    int i, held = 0;
+
+    clock_gettime( CLOCK_MONOTONIC, &now );
+    if (now.tv_sec - *last < 5) return;
+    *last = now.tv_sec;
+    pthread_mutex_lock( &p->lock );
+    for (i = 0; i < MAX_IN_FLIGHT; i++) if (p->flight[i].image) held++;
+    fprintf( stderr, "youri-present: sent %u, returned %u, held by the host %d, queued %d\n",
+             p->next_id, p->returned, held, p->pending );
+    pthread_mutex_unlock( &p->lock );
+}
+
 static void *ack_thread( void *arg )
 {
     struct youri_present *p = arg;
+    time_t last = 0;
 
     for (;;)
     {
+        struct pollfd ready = { p->sock, POLLIN, 0 };
         struct youri_present_ack ack;
         struct iovec iov = { &ack, sizeof(ack) };
         union { struct cmsghdr align; char buf[CMSG_SPACE(sizeof(int))]; } control;
@@ -187,6 +209,9 @@ static void *ack_thread( void *arg )
         struct cmsghdr *cmsg;
         int i, fence = -1;
         ssize_t n;
+
+        report( p, &last );
+        if (poll( &ready, 1, 5000 ) == 0) continue;
 
         hdr.msg_iov = &iov;
         hdr.msg_iovlen = 1;
@@ -209,6 +234,7 @@ static void *ack_thread( void *arg )
             if (!p->flight[i].image || p->flight[i].id != ack.id) continue;
             p_deleteAsync( p->flight[i].image, fence );   /* takes the fence */
             p->flight[i].image = NULL;
+            p->returned++;
             fence = -1;
             break;
         }
