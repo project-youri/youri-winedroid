@@ -3102,6 +3102,13 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     ERR( "swapchain: creating, hwnd %p, %u images asked, mode %d, old %p\n", surface->hwnd,
          create_info->minImageCount, create_info->presentMode, old_swapchain );
 
+#ifdef __ANDROID__
+    /* The screen keeps the image it is showing until the next one arrives. A game asking for a single
+     * image (DXVK 2 and later) then has nothing to draw into, so never make fewer than three. */
+    if (create_info_host.minImageCount < 3)
+        create_info_host.minImageCount = capabilities.maxImageCount ? min( 3, capabilities.maxImageCount ) : 3;
+#endif
+
     create_info_host.imageExtent.width = max( create_info_host.imageExtent.width, capabilities.minImageExtent.width );
     create_info_host.imageExtent.height = max( create_info_host.imageExtent.height, capabilities.minImageExtent.height );
 
