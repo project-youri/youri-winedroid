@@ -5,7 +5,7 @@ name: Sync upstream (The412Banner/proton-wine)
 # straight to main. No pull request. Then it starts the Winedroid build, which publishes
 # a release by itself when green on every ABI. A conflict opens an issue and pushes nothing.
 on:
-  schedule: [{cron: '17 4 * * 1'}]   # weekly, Mondays
+  schedule: [{cron: '17 4 * * *'}]   # daily: a new upstream tag brings its patches
   workflow_dispatch:
     inputs:
       force: {description: 'Run even if the upstream tag did not change', type: boolean, default: false}
