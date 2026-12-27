@@ -6056,6 +6056,18 @@ struct set_keyboard_repeat_reply
     char __pad_12[4];
 };
 
+#define ESYNC_USED_BY_SERVER 0x7eadeeee
+
+enum esync_type
+{
+    ESYNC_SEMAPHORE = 1,
+    ESYNC_AUTO_EVENT,
+    ESYNC_MANUAL_EVENT,
+    ESYNC_MUTEX,
+    ESYNC_AUTO_SERVER,
+    ESYNC_MANUAL_SERVER,
+    ESYNC_QUEUE,
+};
 
 enum inproc_sync_type
 {
@@ -6077,7 +6089,7 @@ struct get_inproc_sync_fd_reply
     struct reply_header __header;
     int           type;
     unsigned int access;
-    unsigned int fsync_shm_idx;
+    unsigned int sync_shm_idx;
     char __pad_20[4];
 };
 
@@ -6092,7 +6104,7 @@ struct get_inproc_alert_fd_reply
 {
     struct reply_header __header;
     obj_handle_t handle;
-    unsigned int fsync_shm_idx;
+    unsigned int sync_shm_idx;
 };
 
 
@@ -7210,6 +7222,6 @@ union generic_reply
     struct fsync_free_shm_idx_reply fsync_free_shm_idx_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 932
+#define SERVER_PROTOCOL_VERSION 933
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

@@ -11,6 +11,8 @@ git -c advice.detachedHead=false checkout -q FETCH_HEAD
 LIST=$(sed -n '/PATCHES=(/,/^ *)/p' build-scripts/build-step-arm64ec.sh | sed -n 's/^[[:space:]]*"\([^"]*\)".*/\1/p')
 [ -n "$LIST" ] || { echo "no patch list found" >&2; exit 1; }
 N=0
+# three patches upstream applies in separate steps (protocol and host tools)
+LIST="server_protocol.def.patch tools_winebuild_arm64ec_x86_64_asm.patch tools_winebuild_spec32_c_import_thunks.patch $LIST"
 for p in $LIST; do
   git apply --whitespace=nowarn "android/patches/$p" || { echo "patch failed: $p" >&2; exit 1; }
   N=$((N+1))
