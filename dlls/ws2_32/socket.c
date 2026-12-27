@@ -3179,6 +3179,32 @@ INT WINAPI WSASendTo( SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
                 lpOverlapped, lpCompletionRoutine );
 }
 
+/* DiRT 3 and DiRT Showdown close their motion telemetry UDP socket at the end of a race and keep
+ * calling sendto() on it. The WSAENOTSOCK failure makes them stop with "sendto failed with error
+ * 10038". For these executables only, such a send reports 0 bytes sent instead, as the Windows fix
+ * DiRTTelemetryErrorFix by RoccoC (based on Carsten Gottschling's fix) does. */
+static BOOL ignore_sendto_on_closed_socket(void)
+{
+    static const WCHAR *const games[] = { L"dirt3_game.exe", L"showdown.exe", L"showdown_avx.exe" };
+    static LONG cached = -1;
+    const WCHAR *app, *p;
+    LONG found = 0;
+    unsigned int i;
+
+    if (cached != -1) return cached;
+    app = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
+    if (app)
+    {
+        if ((p = wcsrchr( app, '\\' ))) app = p + 1;
+        if ((p = wcsrchr( app, '/' ))) app = p + 1;
+        for (i = 0; i < ARRAY_SIZE(games); i++)
+            if (!wcsicmp( app, games[i] )) found = 1;
+    }
+    if (found) FIXME_(winediag)( "sendto() on a closed socket reports 0 bytes sent for %s.\n", debugstr_w(app) );
+    InterlockedExchange( &cached, found );
+    return found;
+}
+
 /***********************************************************************
  *		sendto		(WS2_32.20)
  */
@@ -3191,7 +3217,14 @@ int WINAPI sendto( SOCKET s, const char *buf, int len, int flags, const struct s
     wsabuf.buf = (char*) buf;
 
     if ( WS2_sendto(s, &wsabuf, 1, &n, flags, to, tolen, NULL, NULL) == SOCKET_ERROR )
+    {
+        if (GetLastError() == WSAENOTSOCK && ignore_sendto_on_closed_socket())
+        {
+            SetLastError( 0 );
+            return 0;
+        }
         return SOCKET_ERROR;
+    }
     else
         return n;
 }

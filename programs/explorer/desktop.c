@@ -20,6 +20,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 
 #define COBJMACROS
 #define OEMRESOURCE
@@ -28,7 +29,9 @@
 #include <rpc.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <shlwapi.h>
 #include <ntuser.h>
+#include <commctrl.h>
 #include "exdisp.h"
 
 #include "wine/debug.h"
@@ -49,6 +52,8 @@ struct launcher
     WCHAR *path;
     HICON  icon;
     WCHAR *title;
+    BOOL   selected;
+    BOOL   band_base;  /* selected when the selection box started */
 };
 
 static WCHAR *desktop_folder;
@@ -60,6 +65,7 @@ static int desktop_width, launcher_size, launchers_per_row;
 
 static struct launcher **launchers;
 static unsigned int nb_launchers, nb_allocated;
+static struct launcher *focus_launcher;  /* the last one clicked, outlined while it is selected */
 
 static REFIID tid_ids[] =
 {
@@ -207,11 +213,40 @@ static inline struct shellbrowserwindow *impl_from_IShellBrowser(IShellBrowser *
 static void shellwindows_init(void);
 static void desktopshellbrowserwindow_init(void);
 
+/* as many icons as fit in the height of the work area, used by the column layout */
+static unsigned int launchers_per_column(void)
+{
+    RECT work;
+    int height;
+
+    if (SystemParametersInfoW( SPI_GETWORKAREA, 0, &work, 0 )) height = work.bottom - work.top;
+    else height = GetSystemMetrics( SM_CYSCREEN );
+    return max( 1, height / max( 1, launcher_size ));
+}
+
+/* the Windows 10 style fills the left column first, top to bottom, as Windows does; the
+ * other styles fill the top row first */
+static void get_launcher_cell( unsigned int index, unsigned int *row, unsigned int *col )
+{
+    if (is_win10_style())
+    {
+        unsigned int per_column = launchers_per_column();
+        *col = index / per_column;
+        *row = index % per_column;
+    }
+    else
+    {
+        *row = index / launchers_per_row;
+        *col = index % launchers_per_row;
+    }
+}
+
 static RECT get_icon_rect( unsigned int index )
 {
     RECT rect;
-    unsigned int row = index / launchers_per_row;
-    unsigned int col = index % launchers_per_row;
+    unsigned int row, col;
+
+    get_launcher_cell( index, &row, &col );
 
     rect.left   = col * launcher_size + icon_offset_cx;
     rect.right  = rect.left + icon_cx;
@@ -223,8 +258,9 @@ static RECT get_icon_rect( unsigned int index )
 static RECT get_title_rect( unsigned int index )
 {
     RECT rect;
-    unsigned int row = index / launchers_per_row;
-    unsigned int col = index % launchers_per_row;
+    unsigned int row, col;
+
+    get_launcher_cell( index, &row, &col );
 
     rect.left   = col * launcher_size + title_offset_cx;
     rect.right  = rect.left + title_cx;
@@ -233,20 +269,723 @@ static RECT get_title_rect( unsigned int index )
     return rect;
 }
 
-static const struct launcher *launcher_from_point( int x, int y )
+/* the whole cell of a launcher: its icon, its title and the highlight box around the title */
+static RECT get_launcher_rect( unsigned int index )
+{
+    RECT rect;
+    unsigned int row, col;
+
+    get_launcher_cell( index, &row, &col );
+    rect.left   = col * launcher_size;
+    rect.right  = rect.left + launcher_size;
+    rect.top    = row * launcher_size;
+    rect.bottom = rect.top + launcher_size;
+    return rect;
+}
+
+/* the index of the launcher whose icon or title is at x,y, or -1 */
+static int launcher_index_from_point( int x, int y )
 {
     RECT icon, title;
     unsigned int index;
 
-    if (!nb_launchers) return NULL;
-    index = x / launcher_size + (y / launcher_size) * launchers_per_row;
-    if (index >= nb_launchers) return NULL;
+    if (!nb_launchers || x < 0 || y < 0) return -1;
+    if (is_win10_style())
+    {
+        unsigned int per_column = launchers_per_column();
+        if ((unsigned int)(y / launcher_size) >= per_column) return -1;
+        index = (x / launcher_size) * per_column + y / launcher_size;
+    }
+    else index = x / launcher_size + (y / launcher_size) * launchers_per_row;
+    if (index >= nb_launchers) return -1;
 
     icon = get_icon_rect( index );
     title = get_title_rect( index );
     if ((x < icon.left || x > icon.right || y < icon.top || y > icon.bottom) &&
-        (x < title.left || x > title.right || y < title.top || y > title.bottom)) return NULL;
-    return launchers[index];
+        (x < title.left || x > title.right || y < title.top || y > title.bottom)) return -1;
+    return index;
+}
+
+static const struct launcher *launcher_from_point( int x, int y )
+{
+    int index = launcher_index_from_point( x, y );
+
+    return index == -1 ? NULL : launchers[index];
+}
+
+/* the selection box, dragged from an empty spot of the desktop */
+static struct
+{
+    BOOL  active;  /* the left button went down on an empty spot */
+    BOOL  shown;   /* the mouse moved far enough to show the box */
+    POINT start;
+    RECT  rect;
+} band;
+
+static int pending_click = -1;  /* a click on one of several selected launchers: it alone is selected at button up */
+
+static void set_launcher_selected( HWND hwnd, unsigned int index, BOOL selected )
+{
+    RECT rect;
+
+    if (launchers[index]->selected == selected) return;
+    launchers[index]->selected = selected;
+    rect = get_launcher_rect( index );
+    InvalidateRect( hwnd, &rect, TRUE );
+}
+
+static void set_focus_launcher( HWND hwnd, int index )
+{
+    struct launcher *launcher = index == -1 ? NULL : launchers[index];
+    unsigned int i;
+    RECT rect;
+
+    if (launcher == focus_launcher) return;
+    for (i = 0; i < nb_launchers; i++)
+    {
+        if (launchers[i] != focus_launcher && launchers[i] != launcher) continue;
+        rect = get_launcher_rect( i );
+        InvalidateRect( hwnd, &rect, TRUE );
+    }
+    focus_launcher = launcher;
+}
+
+/* select the launcher at index alone, or none for -1 */
+static void select_only( HWND hwnd, int index )
+{
+    unsigned int i;
+
+    for (i = 0; i < nb_launchers; i++) set_launcher_selected( hwnd, i, (int)i == index );
+    if (index != -1) set_focus_launcher( hwnd, index );
+}
+
+static unsigned int count_selected(void)
+{
+    unsigned int i, count = 0;
+
+    for (i = 0; i < nb_launchers; i++) if (launchers[i]->selected) count++;
+    return count;
+}
+
+/* a click selects the launcher under the mouse alone and Ctrl+click adds or removes it; a press on an
+ * empty spot clears the selection (not with Ctrl) and starts a selection box; a right click on a
+ * selected launcher, or a click on one of several selected ones, keeps the selection */
+static void end_rename( BOOL commit );
+
+static void mouse_down( HWND hwnd, int x, int y, WPARAM keys, BOOL right_button )
+{
+    int hit = launcher_index_from_point( x, y );
+    unsigned int i;
+
+    end_rename( TRUE );
+    pending_click = -1;
+    if (hit == -1)
+    {
+        if (!(keys & MK_CONTROL)) select_only( hwnd, -1 );
+        if (right_button) return;
+        for (i = 0; i < nb_launchers; i++) launchers[i]->band_base = launchers[i]->selected;
+        band.active = TRUE;
+        band.shown = FALSE;
+        band.start.x = x;
+        band.start.y = y;
+        SetRectEmpty( &band.rect );
+        SetCapture( hwnd );
+        return;
+    }
+    if (right_button)
+    {
+        if (!launchers[hit]->selected) select_only( hwnd, hit );
+        return;
+    }
+    if (keys & MK_CONTROL)
+    {
+        set_launcher_selected( hwnd, hit, !launchers[hit]->selected );
+        set_focus_launcher( hwnd, hit );
+        return;
+    }
+    if (launchers[hit]->selected && count_selected() > 1)
+    {
+        set_focus_launcher( hwnd, hit );
+        pending_click = hit;
+        return;
+    }
+    select_only( hwnd, hit );
+}
+
+/* the box selects every launcher whose icon or title it touches; with Ctrl it inverts them instead */
+static void update_band( HWND hwnd, int x, int y )
+{
+    RECT old = band.rect, dirty;
+    unsigned int i;
+
+    if (!band.shown && abs( x - band.start.x ) < GetSystemMetrics( SM_CXDRAG ) &&
+        abs( y - band.start.y ) < GetSystemMetrics( SM_CYDRAG )) return;
+    band.shown = TRUE;
+    band.rect.left   = min( band.start.x, x );
+    band.rect.top    = min( band.start.y, y );
+    band.rect.right  = max( band.start.x, x ) + 1;
+    band.rect.bottom = max( band.start.y, y ) + 1;
+
+    for (i = 0; i < nb_launchers; i++)
+    {
+        RECT dummy, icon = get_icon_rect( i ), title = get_title_rect( i );
+        BOOL inside = IntersectRect( &dummy, &icon, &band.rect ) || IntersectRect( &dummy, &title, &band.rect );
+
+        set_launcher_selected( hwnd, i, launchers[i]->band_base != inside );
+    }
+    UnionRect( &dirty, &old, &band.rect );
+    InvalidateRect( hwnd, &dirty, FALSE );
+}
+
+static void end_band( HWND hwnd )
+{
+    if (!band.active) return;
+    band.active = FALSE;
+    if (band.shown) InvalidateRect( hwnd, &band.rect, FALSE );
+    band.shown = FALSE;
+    if (GetCapture() == hwnd) ReleaseCapture();
+}
+
+static void mouse_up( HWND hwnd, int x, int y )
+{
+    if (band.active) end_band( hwnd );
+    else if (pending_click != -1)
+    {
+        if (pending_click < (int)nb_launchers && launcher_index_from_point( x, y ) == pending_click)
+            select_only( hwnd, pending_click );
+        pending_click = -1;
+    }
+}
+
+/* fill a rectangle with a translucent color */
+static void alpha_fill( HDC hdc, const RECT *rect, COLORREF color, BYTE alpha )
+{
+    BLENDFUNCTION blend = { AC_SRC_OVER, 0, alpha, 0 };
+    HDC mem;
+    HBITMAP bitmap;
+
+    if (rect->right <= rect->left || rect->bottom <= rect->top) return;
+    mem = CreateCompatibleDC( hdc );
+    bitmap = CreateCompatibleBitmap( hdc, 1, 1 );
+    if (mem && bitmap)
+    {
+        HGDIOBJ old = SelectObject( mem, bitmap );
+
+        SetPixel( mem, 0, 0, color );
+        GdiAlphaBlend( hdc, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top,
+                       mem, 0, 0, 1, 1, blend );
+        SelectObject( mem, old );
+    }
+    if (bitmap) DeleteObject( bitmap );
+    if (mem) DeleteDC( mem );
+}
+
+/* a one pixel translucent frame */
+static void alpha_frame( HDC hdc, const RECT *rect, COLORREF color, BYTE alpha )
+{
+    RECT line;
+
+    SetRect( &line, rect->left, rect->top, rect->right, rect->top + 1 );
+    alpha_fill( hdc, &line, color, alpha );
+    SetRect( &line, rect->left, rect->bottom - 1, rect->right, rect->bottom );
+    alpha_fill( hdc, &line, color, alpha );
+    SetRect( &line, rect->left, rect->top + 1, rect->left + 1, rect->bottom - 1 );
+    alpha_fill( hdc, &line, color, alpha );
+    SetRect( &line, rect->right - 1, rect->top + 1, rect->right, rect->bottom - 1 );
+    alpha_fill( hdc, &line, color, alpha );
+}
+
+/* the box as Windows draws it: translucent inside, solid border; Windows 10 blue for the
+ * Windows 10 style (not the accent, which may be grey), the highlight color otherwise */
+static void draw_band( HDC hdc )
+{
+    COLORREF color = is_win10_style() ? RGB(0x00,0x78,0xd7) : GetSysColor( COLOR_HIGHLIGHT );
+    HBRUSH brush = CreateSolidBrush( color );
+
+    alpha_fill( hdc, &band.rect, color, 0x50 );
+    FrameRect( hdc, &band.rect, brush );
+    DeleteObject( brush );
+}
+
+/* in-place rename of a launcher title, as on Windows */
+#define WM_RENAME_END (WM_APP + 1)
+static HWND rename_edit;
+static HFONT rename_font;
+static struct launcher *rename_launcher;
+static WNDPROC rename_orig_proc;
+
+static BOOL launcher_exists( const struct launcher *launcher )
+{
+    unsigned int i;
+
+    for (i = 0; i < nb_launchers; i++) if (launchers[i] == launcher) return TRUE;
+    return FALSE;
+}
+
+/* the new name goes to the .lnk file; the folder watcher then shows the launcher under it */
+static void end_rename( BOOL commit )
+{
+    WCHAR name[MAX_PATH], *path, *slash;
+    HWND edit = rename_edit;
+    int len = 0, dir_len;
+
+    if (!edit) return;
+    rename_edit = NULL;
+    if (commit) len = GetWindowTextW( edit, name, ARRAY_SIZE(name) - 5 );
+    DestroyWindow( edit );
+    if (rename_font) DeleteObject( rename_font );
+    rename_font = 0;
+
+    while (len && name[len - 1] == ' ') name[--len] = 0;
+    if (!len || !launcher_exists( rename_launcher ) || !wcscmp( name, rename_launcher->title )) return;
+    if (wcspbrk( name, L"\\/:*?\"<>|" ) || !(slash = wcsrchr( rename_launcher->path, '\\' )))
+    {
+        MessageBeep( MB_ICONWARNING );
+        return;
+    }
+    dir_len = slash - rename_launcher->path + 1;
+    if (!(path = malloc( (dir_len + len + 5) * sizeof(WCHAR) ))) return;
+    memcpy( path, rename_launcher->path, dir_len * sizeof(WCHAR) );
+    memcpy( path + dir_len, name, len * sizeof(WCHAR) );
+    lstrcpyW( path + dir_len + len, L".lnk" );
+    if (!MoveFileW( rename_launcher->path, path )) MessageBeep( MB_ICONWARNING );
+    free( path );
+}
+
+static LRESULT CALLBACK rename_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    switch (msg)
+    {
+    case WM_GETDLGCODE:
+        return DLGC_WANTALLKEYS;
+    case WM_KEYDOWN:
+        if (wp == VK_RETURN || wp == VK_ESCAPE)
+        {
+            end_rename( wp == VK_RETURN );
+            return 0;
+        }
+        break;
+    case WM_CHAR:
+        if (wp == '\r' || wp == 0x1b) return 0;
+        break;
+    case WM_KILLFOCUS:
+        PostMessageW( hwnd, WM_RENAME_END, 0, 0 );
+        break;
+    case WM_RENAME_END:
+        if (hwnd == rename_edit) end_rename( TRUE );
+        return 0;
+    }
+    return CallWindowProcW( rename_orig_proc, hwnd, msg, wp, lp );
+}
+
+static void start_rename( HWND hwnd, unsigned int index )
+{
+    RECT rect = get_title_rect( index );
+    LOGFONTW lf;
+
+    end_rename( TRUE );
+    MapWindowPoints( hwnd, 0, (POINT *)&rect, 2 );
+    rename_edit = CreateWindowExW( WS_EX_TOPMOST, L"Edit", launchers[index]->title,
+                                   WS_POPUP | WS_BORDER | ES_AUTOHSCROLL | ES_CENTER,
+                                   rect.left - 2, rect.top - 1, rect.right - rect.left + 4, title_cy / 2 + 6,
+                                   hwnd, 0, 0, NULL );
+    if (!rename_edit) return;
+    rename_launcher = launchers[index];
+    SystemParametersInfoW( SPI_GETICONTITLELOGFONT, sizeof(lf), &lf, 0 );
+    if ((rename_font = CreateFontIndirectW( &lf ))) SendMessageW( rename_edit, WM_SETFONT, (WPARAM)rename_font, FALSE );
+    rename_orig_proc = (WNDPROC)SetWindowLongPtrW( rename_edit, GWLP_WNDPROC, (LONG_PTR)rename_proc );
+    SendMessageW( rename_edit, EM_SETSEL, 0, -1 );
+    ShowWindow( rename_edit, SW_SHOW );
+    SetForegroundWindow( rename_edit );
+    SetFocus( rename_edit );
+}
+
+/* the selected launchers go to the Trash together, with one confirmation */
+static void delete_selected(void)
+{
+    SHFILEOPSTRUCTW op = { 0 };
+    unsigned int i, size = 1;
+    WCHAR *list, *p;
+
+    for (i = 0; i < nb_launchers; i++) if (launchers[i]->selected) size += lstrlenW( launchers[i]->path ) + 1;
+    if (size == 1 || !(list = p = malloc( size * sizeof(WCHAR) ))) return;
+    for (i = 0; i < nb_launchers; i++)
+    {
+        if (!launchers[i]->selected) continue;
+        lstrcpyW( p, launchers[i]->path );
+        p += lstrlenW( p ) + 1;
+    }
+    *p = 0;
+    op.wFunc = FO_DELETE;
+    op.pFrom = list;
+    op.fFlags = FOF_ALLOWUNDO;
+    SHFileOperationW( &op );
+    free( list );
+}
+
+/* Properties of several selected launchers: one sheet for all of them, as Windows shows it */
+struct multi_properties
+{
+    WCHAR      **paths;
+    unsigned int count;
+};
+
+static const struct { UINT id; DWORD attr; } multi_attribs[] =
+{
+    { IDC_MP_READONLY, FILE_ATTRIBUTE_READONLY },
+    { IDC_MP_HIDDEN,   FILE_ATTRIBUTE_HIDDEN },
+    { IDC_MP_ARCHIVE,  FILE_ATTRIBUTE_ARCHIVE },
+};
+
+static void init_multi_properties( HWND dlg, const struct multi_properties *props )
+{
+    WCHAR format[64], text[MAX_PATH + 64], type[80], first_type[80] = { 0 }, folder[MAX_PATH] = { 0 };
+    WCHAR size[32], bytes[32];
+    unsigned int i, j, set[ARRAY_SIZE(multi_attribs)] = { 0 };
+    BOOL same_type = TRUE, same_folder = TRUE;
+    HMODULE shell32 = GetModuleHandleW( L"shell32.dll" );
+    ULONGLONG total = 0;
+
+    if (shell32)  /* IDI_SHELL_FILES */
+        SendDlgItemMessageW( dlg, IDC_MP_ICON, STM_SETICON,
+                             (WPARAM)LoadImageW( shell32, MAKEINTRESOURCEW( 133 ), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE ), 0 );
+
+    for (i = 0; i < props->count; i++)
+    {
+        const WCHAR *slash = wcsrchr( props->paths[i], '\\' );
+        size_t dir_len = slash ? slash - props->paths[i] : 0;
+        WIN32_FILE_ATTRIBUTE_DATA data;
+        SHFILEINFOW info;
+
+        if (GetFileAttributesExW( props->paths[i], GetFileExInfoStandard, &data ))
+        {
+            total += ((ULONGLONG)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+            for (j = 0; j < ARRAY_SIZE(multi_attribs); j++)
+                if (data.dwFileAttributes & multi_attribs[j].attr) set[j]++;
+        }
+        type[0] = 0;
+        if (SHGetFileInfoW( props->paths[i], 0, &info, sizeof(info), SHGFI_TYPENAME ))
+            lstrcpynW( type, info.szTypeName, ARRAY_SIZE(type) );
+        if (!i)
+        {
+            lstrcpyW( first_type, type );
+            lstrcpynW( folder, props->paths[i], min( dir_len + 1, ARRAY_SIZE(folder) ) );
+        }
+        else
+        {
+            if (wcscmp( type, first_type )) same_type = FALSE;
+            if (dir_len != wcslen( folder ) || wcsnicmp( props->paths[i], folder, dir_len )) same_folder = FALSE;
+        }
+    }
+
+    LoadStringW( NULL, IDS_MP_FILES, format, ARRAY_SIZE(format) );
+    swprintf( text, ARRAY_SIZE(text), format, props->count );
+    SetDlgItemTextW( dlg, IDC_MP_COUNT, text );
+
+    if (same_type)
+    {
+        LoadStringW( NULL, IDS_MP_ALL_TYPE, format, ARRAY_SIZE(format) );
+        swprintf( text, ARRAY_SIZE(text), format, first_type );
+    }
+    else LoadStringW( NULL, IDS_MP_MULTIPLE_TYPES, text, ARRAY_SIZE(text) );
+    SetDlgItemTextW( dlg, IDC_MP_TYPE, text );
+
+    if (same_folder)
+    {
+        LoadStringW( NULL, IDS_MP_ALL_IN, format, ARRAY_SIZE(format) );
+        swprintf( text, ARRAY_SIZE(text), format, folder );
+    }
+    else LoadStringW( NULL, IDS_MP_VARIOUS_FOLDERS, text, ARRAY_SIZE(text) );
+    SetDlgItemTextW( dlg, IDC_MP_LOCATION, text );
+
+    StrFormatByteSizeW( total, size, ARRAY_SIZE(size) );
+    swprintf( bytes, ARRAY_SIZE(bytes), L"%I64u", total );
+    LoadStringW( NULL, IDS_MP_SIZE, format, ARRAY_SIZE(format) );
+    swprintf( text, ARRAY_SIZE(text), format, size, bytes );
+    SetDlgItemTextW( dlg, IDC_MP_SIZE, text );
+
+    /* an attribute that only some of them have shows the third (mixed) state */
+    for (j = 0; j < ARRAY_SIZE(multi_attribs); j++)
+    {
+        HWND button = GetDlgItem( dlg, multi_attribs[j].id );
+
+        if (!set[j] || set[j] == props->count)
+        {
+            SendMessageW( button, BM_SETSTYLE, BS_AUTOCHECKBOX, FALSE );
+            SendMessageW( button, BM_SETCHECK, set[j] ? BST_CHECKED : BST_UNCHECKED, 0 );
+        }
+        else SendMessageW( button, BM_SETCHECK, BST_INDETERMINATE, 0 );
+    }
+}
+
+static INT_PTR CALLBACK multi_properties_proc( HWND dlg, UINT msg, WPARAM wp, LPARAM lp )
+{
+    struct multi_properties *props = (struct multi_properties *)GetWindowLongPtrW( dlg, DWLP_USER );
+    unsigned int i, j;
+
+    switch (msg)
+    {
+    case WM_INITDIALOG:
+        props = (struct multi_properties *)((PROPSHEETPAGEW *)lp)->lParam;
+        SetWindowLongPtrW( dlg, DWLP_USER, (LONG_PTR)props );
+        init_multi_properties( dlg, props );
+        /* the desktop never holds the foreground: the sheet takes it, as on Windows */
+        SetForegroundWindow( GetParent( dlg ));
+        return TRUE;
+
+    case WM_COMMAND:
+        for (j = 0; j < ARRAY_SIZE(multi_attribs); j++)
+            if (LOWORD(wp) == multi_attribs[j].id && HIWORD(wp) == BN_CLICKED)
+                SendMessageW( GetParent( dlg ), PSM_CHANGED, (WPARAM)dlg, 0 );
+        break;
+
+    case WM_NOTIFY:
+        if (((NMHDR *)lp)->code != PSN_APPLY || !props) break;
+        for (i = 0; i < props->count; i++)
+        {
+            DWORD attr = GetFileAttributesW( props->paths[i] ), new_attr;
+
+            if (attr == INVALID_FILE_ATTRIBUTES) continue;
+            new_attr = attr;
+            for (j = 0; j < ARRAY_SIZE(multi_attribs); j++)
+            {
+                UINT state = IsDlgButtonChecked( dlg, multi_attribs[j].id );
+
+                if (state == BST_CHECKED) new_attr |= multi_attribs[j].attr;
+                else if (state == BST_UNCHECKED) new_attr &= ~multi_attribs[j].attr;
+            }
+            if (new_attr != attr) SetFileAttributesW( props->paths[i], new_attr ? new_attr : FILE_ATTRIBUTE_NORMAL );
+        }
+        SetWindowLongPtrW( dlg, DWLP_MSGRESULT, PSNRET_NOERROR );
+        return TRUE;
+
+    case WM_DESTROY:
+    {
+        HICON icon = (HICON)SendDlgItemMessageW( dlg, IDC_MP_ICON, STM_GETICON, 0, 0 );
+
+        if (icon) DestroyIcon( icon );
+        break;
+    }
+    }
+    return FALSE;
+}
+
+static void show_multi_properties(void)
+{
+    struct multi_properties props = { 0 };
+    PROPSHEETPAGEW page = { sizeof(page) };
+    PROPSHEETHEADERW header = { sizeof(header) };
+    WCHAR caption[MAX_PATH] = { 0 };
+    unsigned int i;
+
+    if (!nb_launchers || !(props.paths = calloc( nb_launchers, sizeof(*props.paths) ))) return;
+    for (i = 0; i < nb_launchers; i++)
+    {
+        if (!launchers[i]->selected || !(props.paths[props.count] = wcsdup( launchers[i]->path ))) continue;
+        if (props.count < 2)
+        {
+            if (props.count) wcsncat( caption, L", ", ARRAY_SIZE(caption) - wcslen( caption ) - 1 );
+            wcsncat( caption, launchers[i]->title, ARRAY_SIZE(caption) - wcslen( caption ) - 1 );
+        }
+        else if (props.count == 2) wcsncat( caption, L", ...", ARRAY_SIZE(caption) - wcslen( caption ) - 1 );
+        props.count++;
+    }
+
+    if (props.count)
+    {
+        page.hInstance = GetModuleHandleW( NULL );
+        page.pszTemplate = MAKEINTRESOURCEW( IDD_MULTI_PROPERTIES );
+        page.pfnDlgProc = multi_properties_proc;
+        page.lParam = (LPARAM)&props;
+        /* no owner: a dialog owned by the desktop window would leave it disabled */
+        header.dwFlags = PSH_PROPSHEETPAGE | PSH_PROPTITLE;
+        header.hInstance = page.hInstance;
+        header.pszCaption = caption;
+        header.nPages = 1;
+        header.ppsp = &page;
+        PropertySheetW( &header );
+    }
+    for (i = 0; i < props.count; i++) free( props.paths[i] );
+    free( props.paths );
+}
+
+static BOOL launcher_in_folder( const struct launcher *launcher, const WCHAR *folder )
+{
+    int len = lstrlenW( folder );
+
+    return !wcsnicmp( launcher->path, folder, len ) && launcher->path[len] == '\\' &&
+           !wcschr( launcher->path + len + 1, '\\' );
+}
+
+/* the shell's context menu of the selected launchers of one desktop folder, or NULL */
+static IContextMenu *get_folder_menu( HWND hwnd, const WCHAR *folder )
+{
+    IShellFolder *desktop, *shell_folder = NULL;
+    IContextMenu *menu = NULL;
+    LPITEMIDLIST pidl, *children;
+    unsigned int i, count = 0;
+
+    if (!folder || !nb_launchers || !(children = calloc( nb_launchers, sizeof(*children) ))) return NULL;
+    if (SUCCEEDED( SHGetDesktopFolder( &desktop ) ))
+    {
+        if (SUCCEEDED( SHParseDisplayName( folder, NULL, &pidl, 0, NULL ) ))
+        {
+            IShellFolder_BindToObject( desktop, pidl, NULL, &IID_IShellFolder, (void **)&shell_folder );
+            ILFree( pidl );
+        }
+        IShellFolder_Release( desktop );
+    }
+    if (shell_folder)
+    {
+        for (i = 0; i < nb_launchers; i++)
+        {
+            if (!launchers[i]->selected || !launcher_in_folder( launchers[i], folder )) continue;
+            if (SUCCEEDED( IShellFolder_ParseDisplayName( shell_folder, hwnd, NULL,
+                                                          launchers[i]->path + lstrlenW( folder ) + 1,
+                                                          NULL, &children[count], NULL ) ))
+                count++;
+        }
+        if (count)
+            IShellFolder_GetUIObjectOf( shell_folder, hwnd, count, (LPCITEMIDLIST *)children,
+                                        &IID_IContextMenu, NULL, (void **)&menu );
+        IShellFolder_Release( shell_folder );
+    }
+    for (i = 0; i < count; i++) ILFree( children[i] );
+    free( children );
+    return menu;
+}
+
+#define IDM_LAUNCHER_FIRST 1       /* the shell menu commands */
+#define IDM_LAUNCHER_LAST  0x6fff
+#define IDM_LAUNCHER_OPEN  0x7000
+
+/* one name at a time: the shell only knows about the selected launchers of one folder */
+static void disable_rename( HMENU menu, IContextMenu *context )
+{
+    int i, count = GetMenuItemCount( menu );
+
+    for (i = 0; i < count; i++)
+    {
+        UINT id = GetMenuItemID( menu, i );
+        WCHAR verb[32] = { 0 };
+
+        if (id < IDM_LAUNCHER_FIRST || id > IDM_LAUNCHER_LAST) continue;
+        if (SUCCEEDED( IContextMenu_GetCommandString( context, id - IDM_LAUNCHER_FIRST, GCS_VERBW, NULL,
+                                                      (char *)verb, ARRAY_SIZE(verb) ) ) &&
+            !wcscmp( verb, L"rename" ))
+            EnableMenuItem( menu, id, MF_BYCOMMAND | MF_GRAYED );
+    }
+}
+
+/* right click on a selected launcher: Open, then the shell's file menu (Cut, Copy, Create Link, Delete,
+ * Rename, Properties); a command runs on the selected launchers of both desktop folders */
+static void show_launcher_menu( HWND hwnd, unsigned int index, LPARAM lparam )
+{
+    const WCHAR *folders[2] = { desktop_folder, desktop_folder_public };
+    IContextMenu *menus[2], *main_menu;
+    WCHAR str[64], verb[32] = { 0 };
+    unsigned int i, g;
+    HMENU menu;
+    POINT pt;
+    int cmd;
+
+    for (g = 0; g < 2; g++) menus[g] = get_folder_menu( hwnd, folders[g] );
+    main_menu = menus[folders[1] && launcher_in_folder( launchers[index], folders[1] ) ? 1 : 0];
+    if (!main_menu) main_menu = menus[0] ? menus[0] : menus[1];
+    if (!(menu = CreatePopupMenu())) goto done;
+
+    LoadStringW( NULL, IDS_DESKTOP_OPEN, str, ARRAY_SIZE(str) );
+    AppendMenuW( menu, MF_STRING, IDM_LAUNCHER_OPEN, str );
+    if (main_menu)
+    {
+        AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
+        IContextMenu_QueryContextMenu( main_menu, menu, 2, IDM_LAUNCHER_FIRST, IDM_LAUNCHER_LAST, CMF_CANRENAME );
+        if (count_selected() > 1) disable_rename( menu, main_menu );
+    }
+    SetMenuDefaultItem( menu, IDM_LAUNCHER_OPEN, FALSE );
+
+    pt.x = (short)LOWORD( lparam );
+    pt.y = (short)HIWORD( lparam );
+    ClientToScreen( hwnd, &pt );
+    cmd = TrackPopupMenuEx( menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN, pt.x, pt.y, hwnd, NULL );
+    DestroyMenu( menu );
+
+    if (cmd == IDM_LAUNCHER_OPEN)
+    {
+        for (i = 0; i < nb_launchers; i++)
+            if (launchers[i]->selected) ShellExecuteW( NULL, L"open", launchers[i]->path, NULL, NULL, SW_SHOWNORMAL );
+    }
+    else if (cmd >= IDM_LAUNCHER_FIRST && cmd <= IDM_LAUNCHER_LAST && main_menu)
+    {
+        IContextMenu_GetCommandString( main_menu, cmd - IDM_LAUNCHER_FIRST, GCS_VERBW, NULL, (char *)verb,
+                                       ARRAY_SIZE(verb) );
+        if (!wcscmp( verb, L"rename" )) start_rename( hwnd, index );
+        else if (!wcscmp( verb, L"delete" )) delete_selected();
+        else if (!wcscmp( verb, L"properties" ) && count_selected() > 1) show_multi_properties();
+        else
+        {
+            static BOOL ole_ready;  /* Cut and Copy use the OLE clipboard */
+
+            if (!ole_ready) ole_ready = SUCCEEDED( OleInitialize( NULL ) );
+            for (g = 0; g < 2; g++)
+            {
+                /* no owner: a dialog owned by the desktop window would leave it disabled */
+                CMINVOKECOMMANDINFO info = { sizeof(info) };
+                HMENU dummy;
+
+                if (!menus[g]) continue;
+                if (menus[g] != main_menu && (dummy = CreatePopupMenu()))
+                {
+                    IContextMenu_QueryContextMenu( menus[g], dummy, 0, IDM_LAUNCHER_FIRST, IDM_LAUNCHER_LAST,
+                                                   CMF_CANRENAME );
+                    DestroyMenu( dummy );
+                }
+                info.lpVerb = MAKEINTRESOURCEA( cmd - IDM_LAUNCHER_FIRST );
+                info.nShow = SW_SHOWNORMAL;
+                IContextMenu_InvokeCommand( menus[g], &info );
+            }
+        }
+    }
+
+done:
+    for (g = 0; g < 2; g++) if (menus[g]) IContextMenu_Release( menus[g] );
+}
+
+/* the highlight box behind the title of a selected launcher: the drawn lines, centred, with a margin */
+static RECT get_title_box( HDC hdc, unsigned int index, const WCHAR *text )
+{
+    RECT title = get_title_rect( index ), box = title;
+    int width;
+
+    DrawTextW( hdc, text, -1, &box, DT_CALCRECT|DT_CENTER|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS );
+    width = min( box.right - box.left, title.right - title.left );
+    box.left = title.left + (title.right - title.left - width) / 2;
+    box.right = box.left + width;
+    box.top = title.top;
+    box.bottom = min( box.bottom, title.bottom );
+    InflateRect( &box, 2, 1 );
+    return box;
+}
+
+/* a selected launcher has its icon tinted with the highlight colour, as Windows XP draws it
+ * (the Windows 10 style puts a light box behind the whole launcher instead) */
+static void draw_launcher_icon( HDC hdc, const struct launcher *launcher, RECT rect )
+{
+    if (launcher->selected && !is_win10_style())
+    {
+        HIMAGELIST list = ImageList_Create( icon_cx, icon_cy, ILC_COLOR32 | ILC_MASK, 1, 0 );
+        BOOL drawn = FALSE;
+
+        if (list)
+        {
+            if (ImageList_AddIcon( list, launcher->icon ) != -1)
+                drawn = ImageList_DrawEx( list, 0, hdc, rect.left, rect.top, icon_cx, icon_cy, CLR_NONE,
+                                          GetSysColor( COLOR_HIGHLIGHT ), ILD_TRANSPARENT | ILD_BLEND50 );
+            ImageList_Destroy( list );
+        }
+        if (drawn) return;
+    }
+    DrawIconEx( hdc, rect.left, rect.top, launcher->icon, icon_cx, icon_cy, 0, 0, DI_DEFAULTSIZE|DI_NORMAL );
 }
 
 static void draw_launchers( HDC hdc, RECT update_rect )
@@ -263,13 +1002,52 @@ static void draw_launchers( HDC hdc, RECT update_rect )
     for (i = 0; i < nb_launchers; i++)
     {
         RECT dummy, icon = get_icon_rect( i ), title = get_title_rect( i );
+        const struct launcher *launcher = launchers[i];
+
+        if (is_win10_style())
+        {
+            RECT cell = get_launcher_rect( i ), text = get_title_box( hdc, i, launcher->title ), box;
+
+            if (!IntersectRect( &dummy, &cell, &update_rect )) continue;
+            if (launcher->selected)
+            {
+                /* a light box around the icon and its title */
+                BOOL focus = launcher == focus_launcher;
+
+                SetRect( &box, cell.left + 2, icon.top - 3, cell.right - 2, text.bottom + 2 );
+                alpha_fill( hdc, &box, RGB(0x99,0xd1,0xff), focus ? 0x6b : 0x55 );
+                alpha_frame( hdc, &box, focus ? RGB(0xbe,0xe4,0xff) : RGB(0x99,0xd1,0xff), focus ? 0xd9 : 0x8c );
+            }
+            DrawIconEx( hdc, icon.left, icon.top, launcher->icon, icon_cx, icon_cy, 0, 0, DI_DEFAULTSIZE|DI_NORMAL );
+            /* white titles with a shadow, readable on any background */
+            OffsetRect( &title, 1, 1 );
+            SetTextColor( hdc, RGB(0,0,0) );
+            DrawTextW( hdc, launcher->title, -1, &title, DT_CENTER|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS );
+            OffsetRect( &title, -1, -1 );
+            SetTextColor( hdc, RGB(255,255,255) );
+            DrawTextW( hdc, launcher->title, -1, &title, DT_CENTER|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS );
+            continue;
+        }
 
         if (IntersectRect( &dummy, &icon, &update_rect ))
-            DrawIconEx( hdc, icon.left, icon.top, launchers[i]->icon, icon_cx, icon_cy,
-                        0, 0, DI_DEFAULTSIZE|DI_NORMAL );
+            draw_launcher_icon( hdc, launcher, icon );
 
-        if (IntersectRect( &dummy, &title, &update_rect ))
-            DrawTextW( hdc, launchers[i]->title, -1, &title,
+        if (launcher->selected)
+        {
+            RECT box = get_title_box( hdc, i, launcher->title );
+
+            if (IntersectRect( &dummy, &box, &update_rect ))
+            {
+                FillRect( hdc, &box, GetSysColorBrush( COLOR_HIGHLIGHT ) );
+                SetTextColor( hdc, GetSysColor( COLOR_HIGHLIGHTTEXT ) );
+                DrawTextW( hdc, launcher->title, -1, &title,
+                           DT_CENTER|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS );
+                SetTextColor( hdc, RGB(255,255,255) );
+                if (launcher == focus_launcher) DrawFocusRect( hdc, &box );
+            }
+        }
+        else if (IntersectRect( &dummy, &title, &update_rect ))
+            DrawTextW( hdc, launcher->title, -1, &title,
                        DT_CENTER|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS );
     }
 
@@ -340,6 +1118,18 @@ static HICON extract_icon( IShellLinkW *link )
     return icon;
 }
 
+/* icon of the target of a shortcut file, used by the start menu */
+HICON get_shortcut_icon( const WCHAR *path )
+{
+    IShellLinkW *link = load_shelllink( path );
+    HICON icon;
+
+    if (!link) return NULL;
+    icon = extract_icon( link );
+    IShellLinkW_Release( link );
+    return icon;
+}
+
 static WCHAR *build_title( const WCHAR *filename, int len )
 {
     const WCHAR *p;
@@ -375,6 +1165,7 @@ static BOOL add_launcher( const WCHAR *folder, const WCHAR *filename, int len_fi
     }
 
     if (!(launcher = malloc( sizeof(*launcher) ))) return FALSE;
+    launcher->selected = launcher->band_base = FALSE;
     if (!(launcher->path = append_path( folder, filename, len_filename ))) goto error;
     if (!(link = load_shelllink( launcher->path ))) goto error;
 
@@ -397,6 +1188,7 @@ error:
 
 static void free_launcher( struct launcher *launcher )
 {
+    if (focus_launcher == launcher) focus_launcher = NULL;
     DestroyIcon( launcher->icon );
     free( launcher->path );
     free( launcher->title );
@@ -816,23 +1608,56 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
         return HTCLIENT;
 
     case WM_ERASEBKGND:
-        if (!using_root) PaintDesktop( (HDC)wp );
+        if (!using_root && !paint_xp_wallpaper( hwnd, (HDC)wp )) PaintDesktop( (HDC)wp );
         return TRUE;
 
     case WM_SETTINGCHANGE:
         if (wp == SPI_SETDESKWALLPAPER)
+        {
             SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, FALSE );
+            reset_xp_wallpaper();
+        }
         return 0;
 
     case WM_PARENTNOTIFY:
         handle_parent_notify( (HWND)lp, wp );
         return 0;
 
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+        if (!using_root)
+            mouse_down( hwnd, (short)LOWORD(lp), (short)HIWORD(lp), wp, message == WM_RBUTTONDOWN );
+        break;
+
+    case WM_MOUSEMOVE:
+        if (!using_root && band.active) update_band( hwnd, (short)LOWORD(lp), (short)HIWORD(lp) );
+        break;
+
+    case WM_LBUTTONUP:
+        if (!using_root) mouse_up( hwnd, (short)LOWORD(lp), (short)HIWORD(lp) );
+        break;
+
+    case WM_CAPTURECHANGED:
+        if ((HWND)lp != hwnd) end_band( hwnd );
+        break;
+
     case WM_LBUTTONDBLCLK:
         if (!using_root)
         {
             const struct launcher *launcher = launcher_from_point( (short)LOWORD(lp), (short)HIWORD(lp) );
             if (launcher) ShellExecuteW( NULL, L"open", launcher->path, NULL, NULL, 0 );
+            /* a quick second press on an empty spot (a tap, then a drag) is a press like any other */
+            else mouse_down( hwnd, (short)LOWORD(lp), (short)HIWORD(lp), wp, FALSE );
+        }
+        return 0;
+
+    case WM_RBUTTONUP:
+        if (!using_root)
+        {
+            int hit = launcher_index_from_point( (short)LOWORD(lp), (short)HIWORD(lp) );
+
+            if (hit != -1 && launchers[hit]->selected) show_launcher_menu( hwnd, hit, lp );
+            else show_desktop_menu( hwnd, lp );
         }
         return 0;
 
@@ -842,8 +1667,9 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
             BeginPaint( hwnd, &ps );
             if (!using_root)
             {
-                PaintDesktop( ps.hdc );
+                if (!paint_xp_wallpaper( hwnd, ps.hdc )) PaintDesktop( ps.hdc );
                 draw_launchers( ps.hdc, ps.rcPaint );
+                if (band.shown) draw_band( ps.hdc );
             }
             EndPaint( hwnd, &ps );
         }
@@ -1344,6 +2170,16 @@ void manage_desktop( WCHAR *arg )
         }
         SetThreadDesktop( desktop );
     }
+#if defined(__ANDROID__) || defined(__aarch64__)
+    else
+    {
+        int wine_no_duplicate_explorer = getenv("WINE_NO_DUPLICATE_EXPLORER") && atoi(getenv("WINE_NO_DUPLICATE_EXPLORER"));
+        if (wine_no_duplicate_explorer == 1)
+        {
+            ExitProcess( 0 );
+        }
+    }
+#endif
 
     /* the desktop process should always have an admin token */
     status = NtSetInformationProcess( GetCurrentProcess(), ProcessWineGrantAdminToken, NULL, 0 );

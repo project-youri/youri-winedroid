@@ -1,4 +1,4 @@
-name: Sync upstream (GameNative/proton-wine)
+name: Sync upstream (The412Banner/proton-wine)
 
 # Takes the changes between the upstream tag we are based on and the newest upstream tag,
 # applies them onto OUR tree (3-way, so our own changes are kept) and commits the result
@@ -16,7 +16,7 @@ permissions:
   issues: write
 
 env:
-  UPSTREAM_REPO: https://github.com/GameNative/proton-wine
+  UPSTREAM_REPO: https://github.com/The412Banner/proton-wine
 
 jobs:
   sync:
@@ -29,7 +29,7 @@ jobs:
       - name: Find newest upstream tag
         id: up
         run: |
-          NEW=$(git ls-remote --tags --refs "$UPSTREAM_REPO" 'proton-*' | sed 's|.*refs/tags/||' | sort -V | tail -1)
+          NEW=$(git ls-remote --tags --refs "$UPSTREAM_REPO" 'build-bionic-layers-*' | sed 's|.*refs/tags/||' | sort -V | tail -1)
           OLD=$(cat UPSTREAM)
           echo "new=$NEW" >> "$GITHUB_OUTPUT"; echo "old=$OLD" >> "$GITHUB_OUTPUT"
           if [ "$NEW" != "$OLD" ] || [ "${{ inputs.force }}" = "true" ]; then echo "go=true" >> "$GITHUB_OUTPUT"; fi
@@ -44,8 +44,14 @@ jobs:
         run: |
           OLD=${{ steps.up.outputs.old }}; NEW=${{ steps.up.outputs.new }}
           git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch -q --depth=1 "$UPSTREAM_REPO" "refs/tags/$OLD:refs/tags/up-old"
-          git fetch -q --depth=1 "$UPSTREAM_REPO" "refs/tags/$NEW:refs/tags/up-new"
+          # upstream keeps its Android changes as patch files: build both patched trees, then diff them
+          for side in old new; do
+            [ $side = old ] && TAG=$OLD || TAG=$NEW
+            sh .youri/materialize.sh "$TAG" "$RUNNER_TEMP/$side"
+            git -C "$RUNNER_TEMP/$side" add -A -f
+            git -C "$RUNNER_TEMP/$side" -c user.name=sync -c user.email=sync@localhost commit -q -m "$TAG"
+            git fetch -q --update-shallow "$RUNNER_TEMP/$side" "+HEAD:refs/tags/up-$side"
+          done
           EXCL=$(sed 's|.*|:(exclude)&|' .youri/sync-exclude.txt)
           # tests are not built (--disable-tests): keep the diff small
           git diff --binary --no-renames up-old up-new -- . $EXCL ':(exclude,glob)**/tests/**' > "$RUNNER_TEMP/up.diff"

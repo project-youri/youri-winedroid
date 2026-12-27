@@ -118,6 +118,10 @@ struct ntdll_thread_data
     void                     *param;         /* thread entry point parameter */
     void                     *jmp_buf;       /* setjmp buffer for exception handling */
     int                      *fsync_apc_futex;
+    unsigned int              sleep0_count;  /* consecutive yields that did not switch */
+    ULONGLONG                 sleep0_last;   /* time of the last one, in Win32 ticks */
+    ULONGLONG                 sleep0_cpu;    /* thread CPU time at the last one, in ns */
+    ULONGLONG                 sleep0_work_last; /* time of the last work gap, in Win32 ticks */
 };
 
 C_ASSERT( sizeof(struct ntdll_thread_data) <= sizeof(((TEB *)0)->GdiTebBatch) );
@@ -204,6 +208,8 @@ extern BOOL terminate_process_running;
 extern LONG terminate_process_exit_code;
 extern HANDLE keyed_event;
 extern int inproc_device_fd;
+extern int ntsync_userspace;      /* WINENTSYNC=1 + server chose userspace ntsync */
+extern int ntsync_opt_in_active;  /* WINENTSYNC=1 + server chose an ntsync backend */
 extern timeout_t server_start_time;
 extern sigset_t server_block_set;
 extern pthread_mutex_t fd_cache_mutex;
@@ -222,9 +228,6 @@ extern BOOL fsync_simulate_sched_quantum;
 extern BOOL fsync_yield_to_waiters;
 
 extern BOOL ac_odyssey;
-
-extern BOOL handle_cpuid_fault( ULONG_PTR *pc, ULONG_PTR *ax, ULONG_PTR *bx, ULONG_PTR *cx, ULONG_PTR *dx );
-extern void emulate_cpuid(void);
 
 extern void init_environment(void);
 extern void init_startup_info(void);
@@ -251,6 +254,7 @@ extern unsigned int server_select( const union select_op *select_op, data_size_t
 extern unsigned int server_wait( const union select_op *select_op, data_size_t size, UINT flags,
                                  const LARGE_INTEGER *timeout );
 extern int get_inproc_alert_fd(void);
+extern BOOL inproc_alert_fd_is_fd(void);
 extern unsigned int server_wait_for_object( HANDLE handle, BOOL alertable, const LARGE_INTEGER *timeout );
 extern unsigned int server_queue_process_apc( HANDLE process, const union apc_call *call,
                                               union apc_result *result );
@@ -300,8 +304,10 @@ extern void *steamclient_handle_fault( LPCVOID addr, DWORD err );
 extern void *anon_mmap_fixed( void *start, size_t size, int prot, int flags );
 extern void *anon_mmap_alloc( size_t size, int prot );
 extern void virtual_init(void);
+extern void sleep0_note_image( const UNICODE_STRING *nt_name );
 extern ULONG_PTR get_system_affinity_mask(void);
 extern void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 );
+extern void virtual_get_reported_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 );
 extern NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size,
                                             SECTION_IMAGE_INFORMATION *info, ULONG_PTR limit_low,
                                             ULONG_PTR limit_high, WORD machine, BOOL prefer_native, off_t offset );
@@ -321,6 +327,7 @@ extern NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_
 extern void virtual_map_user_shared_data(void);
 extern void virtual_init_user_shared_data(void);
 extern NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack );
+extern BOOL virtual_handle_emulated_code_write( void *addr );
 extern unsigned int virtual_locked_server_call( void *req_ptr );
 extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
 extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );
@@ -337,8 +344,7 @@ extern void virtual_set_large_address_space(void);
 extern void virtual_fill_image_information( const struct pe_image_info *pe_info,
                                             SECTION_IMAGE_INFORMATION *info );
 extern void *get_builtin_so_handle( void *module );
-extern NTSTATUS set_builtin_unixlib_name( void *module, const char *name );
-extern BOOL is_emulated_code( ULONG_PTR ptr );
+extern NTSTATUS load_builtin_unixlib( void *module, const char *name );
 
 extern NTSTATUS get_thread_ldt_entry( HANDLE handle, THREAD_DESCRIPTOR_INFORMATION *info, ULONG len );
 extern void *get_native_context( CONTEXT *context );
@@ -377,6 +383,8 @@ extern NTSTATUS sock_read( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE 
                            IO_STATUS_BLOCK *io, void *buffer, ULONG length );
 extern NTSTATUS sock_write( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
                             IO_STATUS_BLOCK *io, const void *buffer, ULONG length );
+extern void sock_recv_fastpath_forget( HANDLE handle );
+extern void sock_server_ioctl_done( UINT code );
 extern NTSTATUS tape_DeviceIoControl( HANDLE device, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
                                       IO_STATUS_BLOCK *io, UINT code, void *in_buffer,
                                       UINT in_size, void *out_buffer, UINT out_size );
@@ -476,6 +484,13 @@ static inline BOOL is_inside_syscall( ULONG_PTR sp )
 {
     return ((char *)sp >= (char *)ntdll_get_thread_data()->kernel_stack &&
             (char *)sp <= (char *)get_syscall_frame());
+}
+
+static inline BOOL is_ec_code( ULONG_PTR ptr )
+{
+    const UINT64 *map = (const UINT64 *)peb->EcCodeBitMap;
+    ULONG_PTR page = ptr / page_size;
+    return (map[page / 64] >> (page & 63)) & 1;
 }
 
 static inline void mutex_lock( pthread_mutex_t *mutex )
@@ -625,6 +640,8 @@ static inline NTSTATUS map_section( HANDLE mapping, void **ptr, SIZE_T *size, UL
     return NtMapViewOfSection( mapping, NtCurrentProcess(), ptr, user_space_wow_limit,
                                0, NULL, size, ViewShare, 0, protect );
 }
+
+static const ULONG cpsr_user_mask = 0xf620fc30;
 
 /* LDT definitions */
 

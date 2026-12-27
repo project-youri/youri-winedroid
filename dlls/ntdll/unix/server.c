@@ -83,6 +83,10 @@
 
 #include "fsync.h"
 
+#ifdef __ANDROID__
+#include "../../../android/ntsync_android/ntsync_wine_glue.h"
+#endif
+
 WINE_DEFAULT_DEBUG_CHANNEL(server);
 WINE_DECLARE_DEBUG_CHANNEL(syscall);
 WINE_DECLARE_DEBUG_CHANNEL(client);
@@ -1360,9 +1364,16 @@ static int setup_config_dir(void)
 
     if (!mkdir( "dosdevices", 0777 ))
     {
+#ifdef __ANDROID__
+        mkdir( "drive_d", 0777 );
+        symlink( "../drive_c", "dosdevices/c:" );
+        symlink( "/storage/emulated/0/", "dosdevices/d:" );
+        symlink( "/data/data/app.gamenative/files/imagefs/", "dosdevices/z:" );
+#else
         mkdir( "drive_c", 0777 );
         symlink( "../drive_c", "dosdevices/c:" );
         symlink( "/", "dosdevices/z:" );
+#endif
     }
     else if (errno != EEXIST) fatal_perror( "cannot create %s/dosdevices", config_dir );
 
@@ -1703,10 +1714,35 @@ size_t server_init_process(void)
                 inproc_device_fd = FSYNC_USED_BY_SERVER;
                 fsync_init( pid );
             }
+            else if (reply->inproc_device == ESYNC_USED_BY_SERVER)
+            {
+                int shm_fd = wine_server_receive_fd( &handle );
+                esync_init( shm_fd );
+            }
+#ifdef __ANDROID__
+            /* WINENTSYNC=1 userspace ntsync: no device fd, attach to the
+             * shared-memory region. The server only sends this sentinel when
+             * WINENTSYNC=1 was set for it, so the default path never gets here. */
+            else if (reply->inproc_device == NTSYNC_ANDROID_USED_BY_SERVER)
+            {
+                int err = ntsync_init( NULL );
+                if (err)
+                    fatal_error( "wineserver uses userspace ntsync (WINENTSYNC=1) but this process "
+                                 "cannot attach to its region (error %d); check that TMPDIR or "
+                                 "NTSYNC_SHM is the same for every Wine process.\n", err );
+                inproc_device_fd = 0;
+                ntsync_userspace = 1;
+                ntsync_opt_in_active = 1;
+            }
+#endif
             else if (reply->inproc_device)
             {
                 inproc_device_fd = wine_server_receive_fd( &handle );
                 assert( handle == reply->inproc_device );
+#ifdef __ANDROID__
+                /* kernel ntsync picked under the WINENTSYNC=1 opt-in: esync steps aside */
+                if (ntsync_opt_in_requested()) ntsync_opt_in_active = 1;
+#endif
             }
         }
     }
@@ -1917,6 +1953,9 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE 
     }
     SERVER_END_REQ;
 
+    /* a duplicated socket loses the receive fast path on its next receive */
+    sock_recv_fastpath_forget( source );
+
     server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
 
     if (fd != -1) close( fd );
@@ -1981,6 +2020,7 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
         ret = wine_server_call( req );
     }
     SERVER_END_REQ;
+    sock_recv_fastpath_forget( handle );
 
     server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
 

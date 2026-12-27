@@ -1459,6 +1459,7 @@ enable_serialui
 enable_setupapi
 enable_sfc
 enable_sfc_os
+enable_sharedgpures_sys
 enable_shcore
 enable_shdoclc
 enable_shdocvw
@@ -1535,6 +1536,7 @@ enable_wevtapi
 enable_wevtsvc
 enable_wiaservc
 enable_wimgapi
+enable_win10_msstyles
 enable_win32u
 enable_winbio
 enable_winbrand
@@ -1581,6 +1583,7 @@ enable_wineps_drv
 enable_wineusb_sys
 enable_winevulkan
 enable_winexinput_sys
+enable_winexp_msstyles
 enable_wing32
 enable_winhttp
 enable_wininet
@@ -21965,6 +21968,7 @@ enable_msiexec=${enable_msiexec:-yes}
 enable_netsh=${enable_netsh:-yes}
 enable_regsvr32=${enable_regsvr32:-yes}
 enable_rundll32=${enable_rundll32:-yes}
+enable_wmic=${enable_wmic:-yes}
 
 enable_win16=${enable_win16:-i386}
 enable_w32skrnl=${enable_w32skrnl:-$enable_win16}
@@ -22707,6 +22711,7 @@ wine_fn_config_makefile dlls/setupapi/tests enable_tests
 wine_fn_config_makefile dlls/setupx.dll16 enable_win16
 wine_fn_config_makefile dlls/sfc enable_sfc
 wine_fn_config_makefile dlls/sfc_os enable_sfc_os
+wine_fn_config_makefile dlls/sharedgpures.sys enable_sharedgpures_sys
 wine_fn_config_makefile dlls/shcore enable_shcore
 wine_fn_config_makefile dlls/shcore/tests enable_tests
 wine_fn_config_makefile dlls/shdoclc enable_shdoclc
@@ -22837,6 +22842,7 @@ wine_fn_config_makefile dlls/wevtsvc enable_wevtsvc
 wine_fn_config_makefile dlls/wiaservc enable_wiaservc
 wine_fn_config_makefile dlls/wiaservc/tests enable_tests
 wine_fn_config_makefile dlls/wimgapi enable_wimgapi
+wine_fn_config_makefile dlls/win10.msstyles enable_win10_msstyles
 wine_fn_config_makefile dlls/win32s16.dll16 enable_win16
 wine_fn_config_makefile dlls/win32u enable_win32u
 wine_fn_config_makefile dlls/win32u/tests enable_tests
@@ -22917,6 +22923,7 @@ wine_fn_config_makefile dlls/wineps16.drv16 enable_win16
 wine_fn_config_makefile dlls/wineusb.sys enable_wineusb_sys
 wine_fn_config_makefile dlls/winevulkan enable_winevulkan
 wine_fn_config_makefile dlls/winexinput.sys enable_winexinput_sys
+wine_fn_config_makefile dlls/winexp.msstyles enable_winexp_msstyles
 wine_fn_config_makefile dlls/wing.dll16 enable_win16
 wine_fn_config_makefile dlls/wing32 enable_wing32
 wine_fn_config_makefile dlls/wing32/tests enable_tests
@@ -23226,15 +23233,11 @@ test "x$enable_tools" = xno || wine_fn_config_makefile tools/wrc enable_wrc
 as_fn_append CONFIGURE_TARGETS " TAGS"
 as_fn_append CONFIGURE_TARGETS " tags"
 as_fn_append CONFIGURE_TARGETS " config.log"
-as_fn_append CONFIGURE_TARGETS " config.status"
-as_fn_append CONFIGURE_TARGETS " include/config.h"
 as_fn_append CONFIGURE_TARGETS " include/config.h.in~"
-as_fn_append CONFIGURE_TARGETS " include/stamp-h"
 as_fn_append CONFIGURE_TARGETS " configure"
 as_fn_append CONFIGURE_TARGETS " configure~"
 as_fn_append CONFIGURE_TARGETS " wine-tools/*"
 as_fn_append CONFIGURE_TARGETS " .idea"
-test "$wine_binary" = wine || as_fn_append CONFIGURE_TARGETS " loader/wine"
 
 if test "x$enable_tools" != xno
 then

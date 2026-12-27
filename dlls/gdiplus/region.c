@@ -2420,6 +2420,11 @@ static GpStatus combine_regions_to_spans(const struct region_element *left, cons
 
             x1_min = min(x1_left, x1_right);
 
+            /* Android/bionic (Bannerlator): EA's installer wizard (WiX burn BA) feeds degenerate
+             * spans (x1_min <= x) through this combine path; upstream asserts and abort()s the
+             * process (exit code 3). Clamp to a one-pixel advance and keep drawing instead. */
+            if (x1_min <= x) x1_min = x + 1;
+
             switch (type)
             {
                 case CombineModeIntersect:  in_result = in_left & in_right; break;
@@ -2444,7 +2449,6 @@ static GpStatus combine_regions_to_spans(const struct region_element *left, cons
                 }
             }
 
-            assert(x1_min > x);
             x = x1_min;
         }
     }

@@ -357,7 +357,6 @@ static BOOL is_ignored_env_var( const char *var )
             STARTS_WITH( var, "SDL_AUDIO_DRIVER=" ) ||
             STARTS_WITH( var, "SDL_VIDEODRIVER=" ) ||
             STARTS_WITH( var, "SDL_VIDEO_DRIVER=" ) ||
-            STARTS_WITH( var, "WAYLAND_DISPLAY=" ) ||
             STARTS_WITH( var, "VK_" ) ||
             STARTS_WITH( var, "XR_" ));
 }
@@ -644,9 +643,12 @@ static BOOL unix_to_win_locale( const char *unix_name, char *win_name )
     char buffer[LOCALE_NAME_MAX_LENGTH];
     char *p, *country = NULL, *modifier = NULL;
 
-    if (!unix_name || !unix_name[0] || !strcmp( unix_name, "C" ))
+    /* Android's libc answers setlocale( ..., "" ) with "C.UTF-8" whatever the environment says;
+     * treat any "C.<charset>" like "C" so LC_ALL (or LANG) still selects the Windows locale. */
+    if (!unix_name || !unix_name[0] || !strcmp( unix_name, "C" ) || !strncmp( unix_name, "C.", 2 ))
     {
         unix_name = getenv( "LC_ALL" );
+        if (!unix_name || !unix_name[0]) unix_name = getenv( "LANG" );
         if (!unix_name || !unix_name[0]) return FALSE;
     }
 
@@ -848,6 +850,15 @@ static void init_locale(void)
 void init_environment(void)
 {
     USHORT *case_table;
+
+#ifdef __ANDROID__
+    /* bionic (Android) ships no locale data beyond "C"/"C.UTF-8"; a bare
+     * setlocale(LC_*, "") therefore falls back to the 7-bit "C" locale, which
+     * breaks UTF-8 codeset detection (init_unix_codepage) and NLS conversion.
+     * Default LC_ALL to a UTF-8 capable locale before any setlocale() runs;
+     * the trailing 0 leaves an explicit environment value untouched. */
+    setenv( "LC_ALL", "C.UTF-8", 0 );
+#endif
 
     init_unix_codepage();
     init_locale();

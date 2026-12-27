@@ -2108,6 +2108,7 @@ static BOOL window_clip_client_surfaces( HWND hwnd )
     win_rect = win->rects.window;
     release_win_ptr( win );
 
+    if (ret && !user_driver->pClipClientSurfaces( hwnd )) return FALSE;
     if (ret) return !force_present_to_surface( &win_rect );
 
     return ret;
@@ -2911,74 +2912,10 @@ static BOOL empty_point( POINT pt )
     return pt.x == -1 && pt.y == -1;
 }
 
-/* When a window is a top-level window that doesn't have WS_EX_TOOLWINDOW, ptMinPosition,
- * ptMaxPosition, and rcNormalPosition are in work area coordinates. Otherwise, they are in screen
- * coordinates. So we need to convert the coordinates to screen coordinates. */
-static void placement_workarea_to_screen( HWND hwnd, WINDOWPLACEMENT *wp )
-{
-    DWORD style, ex_style;
-    MONITORINFO mon_info;
-
-    if (hwnd == NtUserGetDesktopWindow())
-        return;
-
-    style = get_window_long( hwnd, GWL_STYLE );
-    ex_style = get_window_long( hwnd, GWL_EXSTYLE );
-
-    if (style & WS_CHILD || ex_style & WS_EX_TOOLWINDOW)
-        return;
-
-    mon_info = monitor_info_from_rect( wp->rcNormalPosition, get_thread_dpi() );
-
-    if (!empty_point( wp->ptMinPosition ))
-    {
-        wp->ptMinPosition.x += mon_info.rcWork.left;
-        wp->ptMinPosition.y += mon_info.rcWork.top;
-    }
-
-    if (!empty_point( wp->ptMaxPosition ))
-    {
-        wp->ptMaxPosition.x += mon_info.rcWork.left;
-        wp->ptMaxPosition.y += mon_info.rcWork.top;
-    }
-
-    OffsetRect( &wp->rcNormalPosition, mon_info.rcWork.left, mon_info.rcWork.top );
-}
-
-static void placement_screen_to_workarea( HWND hwnd, WINDOWPLACEMENT *wp )
-{
-    DWORD style, ex_style;
-    MONITORINFO mon_info;
-
-    if (hwnd == NtUserGetDesktopWindow())
-        return;
-
-    style = get_window_long( hwnd, GWL_STYLE );
-    ex_style = get_window_long( hwnd, GWL_EXSTYLE );
-
-    if (style & WS_CHILD || ex_style & WS_EX_TOOLWINDOW)
-        return;
-
-    mon_info = monitor_info_from_rect( wp->rcNormalPosition, get_thread_dpi() );
-
-    if (!empty_point( wp->ptMinPosition ))
-    {
-        wp->ptMinPosition.x -= mon_info.rcWork.left;
-        wp->ptMinPosition.y -= mon_info.rcWork.top;
-    }
-
-    /* ptMaxPosition is in screen coordinates when WS_MAXIMIZE is present */
-    if (!(style & WS_MAXIMIZE) && !empty_point( wp->ptMaxPosition ))
-    {
-        wp->ptMaxPosition.x -= mon_info.rcWork.left;
-        wp->ptMaxPosition.y -= mon_info.rcWork.top;
-    }
-
-    OffsetRect( &wp->rcNormalPosition, -mon_info.rcWork.left, -mon_info.rcWork.top );
-}
-
-/* Coordinates returned in WINDOWPLACEMENT is always in screen coordinates */
-BOOL get_window_placement( HWND hwnd, WINDOWPLACEMENT *placement )
+/***********************************************************************
+ *           NtUserGetWindowPlacement (win32u.@)
+ */
+BOOL WINAPI NtUserGetWindowPlacement( HWND hwnd, WINDOWPLACEMENT *placement )
 {
     WND *win = get_win_ptr( hwnd );
     UINT win_dpi;
@@ -3056,25 +2993,12 @@ BOOL get_window_placement( HWND hwnd, WINDOWPLACEMENT *placement )
         : map_dpi_point( win->max_pos, win_dpi, get_thread_dpi() );
     placement->rcNormalPosition = map_dpi_rect( win->normal_rect, win_dpi, get_thread_dpi() );
     release_win_ptr( win );
+
+    TRACE( "%p: returning min %d,%d max %d,%d normal %s\n",
+           hwnd, placement->ptMinPosition.x, placement->ptMinPosition.y,
+           placement->ptMaxPosition.x, placement->ptMaxPosition.y,
+           wine_dbgstr_rect(&placement->rcNormalPosition) );
     return TRUE;
-}
-
-/***********************************************************************
- *           NtUserGetWindowPlacement (win32u.@)
- */
-BOOL WINAPI NtUserGetWindowPlacement( HWND hwnd, WINDOWPLACEMENT *placement )
-{
-    BOOL ret = get_window_placement( hwnd, placement );
-
-    if (ret)
-    {
-        placement_screen_to_workarea( hwnd, placement );
-        TRACE( "%p: returning min %d,%d max %d,%d normal %s\n",
-               hwnd, placement->ptMinPosition.x, placement->ptMinPosition.y,
-               placement->ptMaxPosition.x, placement->ptMaxPosition.y,
-               wine_dbgstr_rect(&placement->rcNormalPosition) );
-    }
-    return ret;
 }
 
 /* make sure the specified rect is visible on screen */
@@ -3082,6 +3006,7 @@ static void make_rect_onscreen( RECT *rect )
 {
     MONITORINFO info = monitor_info_from_rect( *rect, get_thread_dpi() );
 
+    /* FIXME: map coordinates from rcWork to rcMonitor */
     if (rect->right <= info.rcWork.left)
     {
         rect->right += info.rcWork.left - rect->left;
@@ -3112,7 +3037,7 @@ UINT WINAPI NtUserGetInternalWindowPos( HWND hwnd, RECT *rect, POINT *pt )
     WINDOWPLACEMENT placement;
 
     placement.length = sizeof(placement);
-    if (!get_window_placement( hwnd, &placement )) return 0;
+    if (!NtUserGetWindowPlacement( hwnd, &placement )) return 0;
     if (rect) *rect = placement.rcNormalPosition;
     if (pt) *pt = placement.ptMinPosition;
     return placement.showCmd;
@@ -3141,7 +3066,6 @@ void set_window_normal_placement( HWND hwnd, RECT rect )
     }
 }
 
-/* Coordinates in WINDOWPLACEMENT should already be in screen coordinates instead of work area coordinates */
 static BOOL set_window_placement( HWND hwnd, const WINDOWPLACEMENT *wndpl, UINT flags )
 {
     WND *win = get_win_ptr( hwnd );
@@ -3209,8 +3133,6 @@ static BOOL set_window_placement( HWND hwnd, const WINDOWPLACEMENT *wndpl, UINT 
  */
 BOOL WINAPI NtUserSetWindowPlacement( HWND hwnd, const WINDOWPLACEMENT *wpl )
 {
-    WINDOWPLACEMENT wp_screen;
-
     UINT flags = PLACE_MAX | PLACE_RECT;
     if (!wpl) return FALSE;
     if (wpl->length != sizeof(*wpl))
@@ -3219,10 +3141,7 @@ BOOL WINAPI NtUserSetWindowPlacement( HWND hwnd, const WINDOWPLACEMENT *wpl )
         return FALSE;
     }
     if (wpl->flags & WPF_SETMINPOSITION) flags |= PLACE_MIN;
-
-    wp_screen = *wpl;
-    placement_workarea_to_screen( hwnd, &wp_screen );
-    return set_window_placement( hwnd, &wp_screen, flags );
+    return set_window_placement( hwnd, wpl, flags );
 }
 
 /*****************************************************************************
@@ -4694,7 +4613,7 @@ static UINT window_min_maximize( HWND hwnd, UINT cmd, RECT *rect )
     TRACE( "%p %u\n", hwnd, cmd );
 
     wpl.length = sizeof(wpl);
-    get_window_placement( hwnd, &wpl );
+    NtUserGetWindowPlacement( hwnd, &wpl );
 
     if (call_hooks( WH_CBT, HCBT_MINMAX, (WPARAM)hwnd, cmd, 0 ))
         return SWP_NOSIZE | SWP_NOMOVE;
@@ -4849,11 +4768,19 @@ void update_window_state( HWND hwnd )
     RECT valid_rects[2], surface_rect;
     struct window_surface *surface;
     struct window_rects new_rects;
+    BOOL had_surface = FALSE;
+    WND *win;
 
     if (!is_current_thread_window( hwnd ))
     {
         NtUserPostMessage( hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0 );
         return;
+    }
+
+    if ((win = get_win_ptr( hwnd )) && win != WND_OTHER_PROCESS && win != WND_DESKTOP)
+    {
+        had_surface = win->surface && win->surface != &dummy_surface;
+        release_win_ptr( win );
     }
 
     context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( hwnd ));
@@ -4863,6 +4790,11 @@ void update_window_state( HWND hwnd )
     surface = get_window_surface( hwnd, swp_flags, FALSE, &new_rects, &surface_rect );
     apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, valid_rects );
     if (surface) window_surface_release( surface );
+
+    /* A window that got a Vulkan or OpenGL client has lost its surface: its frame is now drawn
+     * straight to the display, which doesn't show the frame painted in the surface, so paint
+     * it again. */
+    if (had_surface && !surface) NtUserRedrawWindow( hwnd, NULL, 0, RDW_FRAME | RDW_INVALIDATE | RDW_NOCHILDREN );
 
     set_thread_dpi_awareness_context( context );
 }
@@ -4914,7 +4846,6 @@ static BOOL show_window( HWND hwnd, INT cmd )
             || !strcmp( sgi, "2138140" )    /* Didactic Jesus Game */
             || !strcmp( sgi, "2208730" )    /* Raiders of Ruin */
             || !strcmp( sgi, "782330" )     /* DOOM Eternal */
-            || !strcmp( sgi, "107410" )     /* Arma 3 */
             ))
             goto done;
     }
@@ -5810,19 +5741,16 @@ int disable_gamescope_max_size_hack(void)
 static void style_fixup_workarounds( CREATESTRUCTW *cs, const UNICODE_STRING *class_name )
 {
     static const WCHAR BlockClickMASKWndW[] = {'B','l','o','c','k','C','l','i','c','k','M','A','S','K','W','n','d'};
-    static const WCHAR EASteamLauncherSplash[] = {'E','A','S','t','e','a','m','L','a','u','n','c','h','e','r','S','p','l','a','s','h'};
     static const struct
     {
         const WCHAR *class_name;
         const char *wm;
         const char *game_id;
-        unsigned int set_exstyle;
-        unsigned int clear_exstyle;
+        unsigned exstyle;
     }
     workarounds[] =
     {
         { BlockClickMASKWndW, "steamcompmgr", "3839850", WS_EX_NOACTIVATE },
-        { EASteamLauncherSplash, "steamcompmgr", NULL, 0, WS_EX_TOOLWINDOW },
     };
     const char *sgi = getenv( "SteamGameId" );
     unsigned int i;
@@ -5837,9 +5765,8 @@ static void style_fixup_workarounds( CREATESTRUCTW *cs, const UNICODE_STRING *cl
                  (class_name->Length == wcslen( workarounds[i].class_name ) * sizeof(WCHAR)
                  && !memcmp( class_name->Buffer, workarounds[i].class_name, class_name->Length ))))
         {
-            FIXME( "HACK: %#x/%#x for %s.\n", workarounds[i].set_exstyle, workarounds[i].clear_exstyle, debugstr_us(class_name) );
-            cs->dwExStyle |= workarounds[i].set_exstyle;
-            cs->dwExStyle &= ~workarounds[i].clear_exstyle;
+            FIXME( "HACK: adding %#x exstyle for %s.\n", workarounds[i].exstyle, debugstr_w( cs->lpszClass ));
+            cs->dwExStyle |= workarounds[i].exstyle;
         }
     }
 }

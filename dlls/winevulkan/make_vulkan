@@ -64,7 +64,7 @@ from enum import Enum
 LOGGER = logging.Logger("vulkan")
 LOGGER.addHandler(logging.StreamHandler())
 
-VK_XML_VERSION = "1.4.357"
+VK_XML_VERSION = "1.4.339"
 WINE_VK_VERSION = (1, 4)
 
 # Filenames to create.
@@ -175,8 +175,6 @@ PERF_CRITICAL_FUNCTIONS = [
     "vkUpdateDescriptorSets",
     "vkUpdateDescriptorSetWithTemplate",
     "vkGetDescriptorEXT",
-    "vkWriteResourceDescriptorsEXT",
-    "vkWriteSamplerDescriptorsEXT",
 ]
 
 # Table of functions for which we have a special implementation.
@@ -249,12 +247,6 @@ USER_DRIVER_FUNCS = {
     "vkQueueSubmit2KHR",
     "vkUnmapMemory",
     "vkUnmapMemory2KHR",
-    "vkGetSemaphoreCounterValue",
-    "vkGetSemaphoreCounterValueKHR",
-    "vkSignalSemaphore",
-    "vkSignalSemaphoreKHR",
-    "vkWaitSemaphores",
-    "vkWaitSemaphoresKHR",
 }
 
 # functions for which the unix thunk is manually implemented
@@ -1823,6 +1815,7 @@ class VkStruct(Sequence):
         self.registry = registry
         self.name = name
         self.members = members
+        self.returnedonly = returnedonly
         self.structextends = structextends
         self.required = False
         self.alias = alias
@@ -1862,19 +1855,20 @@ class VkStruct(Sequence):
         # marked as 'returnedonly'.
         returnedonly = True if struct.attrib.get("returnedonly") else False
 
+        # Those structs seem to be broken in spec, they are specified as
+        # returned only, but documented as input structs.
+        if name in ["VkPipelineShaderStageRequiredSubgroupSizeCreateInfo"]:
+            returnedonly = False
+
+        # Those structs don't have returnedonly in spec, but they could (should?).
+        if name in ["VkSurfaceCapabilitiesPresentBarrierNV"]:
+            returnedonly = True
+
         structextends = struct.attrib.get("structextends")
         structextends = structextends.split(",") if structextends else []
 
         members = filter(is_api_supported, struct.findall("member"))
         members = [VkMember.from_xml(registry, member, returnedonly) for member in members]
-
-        # don't flag dynamic arrays with input/output lengths as returnedonly
-        for member in filter(lambda m: m.returnedonly, members):
-            for len in filter(lambda m: m.name == member.dyn_array_len, members):
-                len.returnedonly = False
-            if member.is_dynamic_array():
-                member.returnedonly = False
-
         return VkStruct(registry, name, members, returnedonly, structextends, union=union)
 
     def set_order(self, order, structs):
@@ -1894,10 +1888,6 @@ class VkStruct(Sequence):
     @property
     def extension(self):
         return self.registry.types[self.name]["extension"]
-
-    @property
-    def returnedonly(self):
-        return all(m.returnedonly for m in self.members)
 
     @property
     def struct_extensions(self):
@@ -2040,7 +2030,7 @@ class VkStruct(Sequence):
             # for non-pointer members, check for returnedonly and const attributes
             if not m.is_pointer() or m.type == "void":
                 if direction == Direction.INPUT:
-                    if m.returnedonly:
+                    if self.returnedonly:
                         continue
                 else:
                     if is_const or m.is_const():
@@ -2135,7 +2125,7 @@ class StructConversionFunction(object):
         else:
             if m.name == "pNext":
                 return True
-            if m.name != "sType" and m.returnedonly and not m.needs_conversion(
+            if m.name != "sType" and struct.returnedonly and not m.needs_conversion(
                     self.conv, self.unwrap, Direction.INPUT, self.const):
                 return False
         return True
@@ -2181,9 +2171,6 @@ class StructConversionFunction(object):
             body += "static void {0}(".format(self.name)
 
             params = ["const {0} *in".format(self.type), "{0} *out".format(self.type)]
-
-            if self.operand.union:
-                params.append("VkFlags selector")
 
             # Generate parameter list
             if needs_alloc:

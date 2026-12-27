@@ -92,7 +92,6 @@ struct message
     unsigned int           data_size; /* size of message data */
     unsigned int           unique_id; /* unique id for nested hw message waits */
     struct message_result *result;    /* result in sender queue */
-    int                    not_mergeable; /* message can not be coalesced */
 };
 
 struct timer
@@ -116,13 +115,6 @@ struct pointer_state
     int cursor_pos_updated;     /* updated mouse cursor position since last client tracking request */
 };
 
-struct attachment
-{
-    struct list entry;
-    struct msg_queue *queue_from;
-    struct msg_queue *queue_to;
-};
-
 struct thread_input
 {
     struct object          obj;           /* object header */
@@ -130,7 +122,6 @@ struct thread_input
     int                    caret_hide;    /* caret hide count */
     int                    caret_state;   /* caret on/off state */
     struct list            msg_list;      /* list of hardware messages */
-    struct list            attachments;
     timeout_t              user_time;     /* time of last user input */
     unsigned char          desktop_keystate[256]; /* desktop keystate when keystate was synced */
     struct pointer_state   pointer_state;
@@ -267,19 +258,22 @@ static void set_caret_window( struct thread_input *input, input_shm_t *shared, u
 }
 
 /* create a thread input object */
-static struct thread_input *create_thread_input( struct desktop *desktop )
+static struct thread_input *create_thread_input( struct thread *thread )
 {
     struct thread_input *input;
 
     if ((input = alloc_object( &thread_input_ops )))
     {
-        input->desktop = (struct desktop *)grab_object( desktop );
         list_init( &input->msg_list );
-        list_init( &input->attachments );
         input->user_time = 0;
         input->shared = NULL;
         input->pointer_state.pointer_id = ~0u;
 
+        if (!(input->desktop = get_thread_desktop( thread, 0 /* FIXME: access rights */ )))
+        {
+            release_object( input );
+            return NULL;
+        }
         memcpy( input->desktop_keystate, (const void *)input->desktop->shared->keystate,
                 sizeof(input->desktop_keystate) );
 
@@ -317,11 +311,9 @@ static struct msg_queue *create_msg_queue( struct thread *thread, struct thread_
     struct desktop *desktop;
     int i;
 
-    if (!(desktop = get_thread_desktop( thread, 0 /* FIXME: access rights */ ))) return NULL;
-
     if (!input)
     {
-        if (!(new_input = create_thread_input( desktop ))) return NULL;
+        if (!(new_input = create_thread_input( thread ))) return NULL;
         input = new_input;
     }
 
@@ -365,11 +357,14 @@ static struct msg_queue *create_msg_queue( struct thread *thread, struct thread_
         SHARED_WRITE_END;
 
         thread->queue = queue;
-        add_desktop_hook_count( desktop, thread, 1 );
-    }
 
+        if ((desktop = get_thread_desktop( thread, 0 )))
+        {
+            add_desktop_hook_count( desktop, thread, 1 );
+            release_object( desktop );
+        }
+    }
     if (new_input) release_object( new_input );
-    release_object( desktop );
     return queue;
 
 error:
@@ -435,59 +430,43 @@ static void unlock_input_keystate( struct thread_input *input )
 }
 
 /* change the thread input data of a given thread */
-static void assign_thread_input( struct msg_queue *queue, struct thread_input *new_input )
+static int assign_thread_input( struct thread *thread, struct thread_input *new_input )
 {
-    struct thread_input *old_input = queue->input;
-    user_handle_t new_focus = 0, new_active = 0;
-    struct thread *owner;
+    struct msg_queue *queue = thread->queue;
+    input_shm_t *input_shm;
 
-    if (old_input == new_input) return;
-
-    if (old_input->shared->focus && (owner = get_window_thread( old_input->shared->focus )))
+    if (!queue)
     {
-        new_focus = owner->queue == queue ? old_input->shared->focus : 0;
-        release_object( owner );
+        thread->queue = create_msg_queue( thread, new_input );
+        return thread->queue != NULL;
     }
-    if (old_input->shared->active && (owner = get_window_thread( old_input->shared->active )))
+    if (queue->input)
     {
-        new_active = owner->queue == queue ? old_input->shared->active : 0;
-        release_object( owner );
-    }
+        input_shm = queue->input->shared;
 
-    SHARED_WRITE_BEGIN( old_input->shared, input_shm_t )
-    {
-        input_shm_t *old_shared = shared;
-
-        SHARED_WRITE_BEGIN( new_input->shared, input_shm_t )
+        SHARED_WRITE_BEGIN( input_shm, input_shm_t )
         {
-            input_shm_t *new_shared = shared;
-
-            if (!new_shared->focus) new_shared->focus = new_focus;
-            if (new_focus) old_shared->focus = 0;
-            if (!new_shared->active) new_shared->active = new_active;
-            if (new_active) old_shared->active = 0;
-
-            new_shared->cursor_count += queue->cursor_count;
-            old_shared->cursor_count -= queue->cursor_count;
-
-            memset( (void *)new_shared->keystate, 0, sizeof(new_shared->keystate) );
-            new_shared->keystate_serial = 1;
+            shared->cursor_count -= queue->cursor_count;
         }
         SHARED_WRITE_END;
+
+        if (queue->keystate_lock) unlock_input_keystate( queue->input );
+
+        /* invalidate the old object to force clients to refresh their cached thread input */
+        invalidate_shared_object( queue->input->shared );
+        release_object( queue->input );
+    }
+    queue->input = (struct thread_input *)grab_object( new_input );
+    if (queue->keystate_lock) lock_input_keystate( queue->input );
+
+    input_shm = new_input->shared;
+    SHARED_WRITE_BEGIN( input_shm, input_shm_t )
+    {
+        shared->cursor_count += queue->cursor_count;
     }
     SHARED_WRITE_END;
 
-    if (queue->keystate_lock)
-    {
-        unlock_input_keystate( old_input );
-        lock_input_keystate( new_input );
-    }
-
-    /* invalidate the old object to force clients to refresh their cached thread input */
-    invalidate_shared_object( old_input->shared );
-    release_object( old_input );
-
-    queue->input = (struct thread_input *)grab_object( new_input );
+    return 1;
 }
 
 /* allocate a hardware message and its data */
@@ -594,7 +573,15 @@ static int update_desktop_cursor_pos( struct desktop *desktop, user_handle_t win
     SHARED_WRITE_END;
 
     if (!win || !is_window_visible( win ) || is_window_transparent( win ))
-        win = shallow_window_from_point( desktop, x, y );
+    {
+        /* a window holding the capture keeps the cursor, as on Windows, where WM_SETCURSOR
+         * is not sent to other windows during a capture */
+        struct thread_input *input = desktop->foreground_input;
+        user_handle_t capture = input ? input->shared->capture : 0;
+
+        if (capture && is_window_visible( capture )) win = capture;
+        else win = shallow_window_from_point( desktop, x, y );
+    }
     if (update_desktop_cursor_window( desktop, win )) updated = 1;
 
     return updated;
@@ -914,14 +901,12 @@ static int merge_mousemove( struct thread_input *input, const struct message *ms
     struct message *prev;
 
     if (!(prev = find_mouse_message( input, msg ))) return 0;
-    if (prev->not_mergeable) return 0;
 
     prev->wparam  = msg->wparam;
     prev->lparam  = msg->lparam;
     prev->x       = msg->x;
     prev->y       = msg->y;
     prev->time    = msg->time;
-    prev->not_mergeable = msg->not_mergeable;
     if (msg->type == MSG_HARDWARE && prev->data && msg->data)
     {
         struct hardware_msg_data *prev_data = prev->data;
@@ -1374,7 +1359,6 @@ static void msg_queue_destroy( struct object *obj )
     struct list *ptr;
     struct hotkey *hotkey, *hotkey2;
     input_shm_t *input_shm = queue->input->shared;
-    struct attachment *attach, *next;
     int i;
 
     cleanup_results( queue );
@@ -1387,13 +1371,6 @@ static void msg_queue_destroy( struct object *obj )
             list_remove( &hotkey->entry );
             free( hotkey );
         }
-    }
-
-    LIST_FOR_EACH_ENTRY_SAFE( attach, next, &queue->input->attachments, struct attachment, entry )
-    {
-        if (attach->queue_from != queue && attach->queue_to != queue) continue;
-        list_remove( &attach->entry );
-        free( attach );
     }
 
     while ((ptr = list_head( &queue->pending_timers )))
@@ -1443,14 +1420,7 @@ static void thread_input_dump( struct object *obj, int verbose )
 static void thread_input_destroy( struct object *obj )
 {
     struct thread_input *input = (struct thread_input *)obj;
-    struct attachment *attach, *next;
     struct desktop *desktop;
-
-    LIST_FOR_EACH_ENTRY_SAFE( attach, next, &input->attachments, struct attachment, entry )
-    {
-        list_remove( &attach->entry );
-        free( attach );
-    }
 
     empty_msg_list( &input->msg_list );
     if ((desktop = input->desktop))
@@ -1511,53 +1481,105 @@ int init_thread_queue( struct thread *thread )
 }
 
 /* attach two thread input data structures */
-void attach_thread_input( struct msg_queue *queue_from, struct msg_queue *queue_to )
+int attach_thread_input( struct thread *thread_from, struct thread *thread_to )
 {
-    struct thread_input *old_input, *new_input = queue_to->input;
-    struct attachment *attach;
+    struct desktop *desktop;
+    struct thread_input *input, *old_input;
+    int ret;
 
-    if (!(attach = mem_alloc( sizeof(*attach) ))) return;
-    attach->queue_from = queue_from;
-    attach->queue_to = queue_to;
-
-    old_input = (struct thread_input *)grab_object( queue_from->input );
-    list_add_tail( &old_input->attachments, &attach->entry );
-
-    LIST_FOR_EACH_ENTRY( attach, &old_input->attachments, struct attachment, entry )
+    if (!thread_to->queue && !(thread_to->queue = create_msg_queue( thread_to, NULL ))) return 0;
+    if (!(desktop = get_thread_desktop( thread_from, 0 ))) return 0;
+    input = (struct thread_input *)grab_object( thread_to->queue->input );
+    if (input->desktop != desktop)
     {
-        assign_thread_input( attach->queue_from, new_input );
-        assign_thread_input( attach->queue_to, new_input );
+        set_error( STATUS_ACCESS_DENIED );
+        release_object( input );
+        release_object( desktop );
+        return 0;
     }
-    if (old_input != new_input) list_move_tail( &new_input->attachments, &old_input->attachments );
+    release_object( desktop );
 
-    release_object( old_input );
+    if (thread_from->queue)
+    {
+        input_shm_t *old_input_shm, *input_shm;
+        old_input = thread_from->queue->input;
+        old_input_shm = old_input->shared;
+        input_shm = input->shared;
+
+        SHARED_WRITE_BEGIN( input_shm, input_shm_t )
+        {
+            if (!shared->active) shared->active = old_input_shm->active;
+            if (!shared->focus) shared->focus = old_input_shm->focus;
+        }
+        SHARED_WRITE_END;
+    }
+
+    ret = assign_thread_input( thread_from, input );
+    if (ret)
+    {
+        input_shm_t *input_shm = input->shared;
+        SHARED_WRITE_BEGIN( input_shm, input_shm_t )
+        {
+            memset( (void *)shared->keystate, 0, sizeof(shared->keystate) );
+            shared->keystate_serial = 1;
+        }
+        SHARED_WRITE_END;
+    }
+    release_object( input );
+    return ret;
 }
 
 /* detach two thread input data structures */
-void detach_thread_input( struct msg_queue *queue_from, struct msg_queue *queue_to, struct desktop *desktop )
+void detach_thread_input( struct thread *thread_from )
 {
-    struct thread_input *old_input = queue_from->input, *new_input;
-    struct attachment *attach, *next;
-    int count = 0;
+    struct thread *thread;
+    struct thread_input *input, *old_input = thread_from->queue->input;
 
-    LIST_FOR_EACH_ENTRY_SAFE( attach, next, &old_input->attachments, struct attachment, entry )
+    if ((input = create_thread_input( thread_from )))
     {
-        if (attach->queue_from != queue_from && (!queue_to || attach->queue_from != queue_to)) continue;
-        if (attach->queue_to != queue_from && (!queue_to || attach->queue_to != queue_to)) continue;
-        if (count++ && queue_to) break;
-        list_remove( &attach->entry );
-        free( attach );
-    }
-    if (queue_to)
-    {
-        if (!count) return set_error( STATUS_INVALID_PARAMETER );
-        if (count > 1) return;
-    }
-    /* TODO: detaching a thread may create two separate thread input graphs */
+        input_shm_t *old_input_shm, *input_shm;
+        old_input_shm = old_input->shared;
+        input_shm = input->shared;
 
-    if (!(new_input = create_thread_input( desktop ))) return;
-    assign_thread_input( queue_from, new_input );
-    release_object( new_input );
+        if (old_input_shm->focus && (thread = get_window_thread( old_input_shm->focus )))
+        {
+            if (thread == thread_from)
+            {
+                SHARED_WRITE_BEGIN( old_input_shm, input_shm_t )
+                {
+                    input_shm_t *old_shared = shared;
+                    SHARED_WRITE_BEGIN( input_shm, input_shm_t )
+                    {
+                        shared->focus = old_shared->focus;
+                        old_shared->focus = 0;
+                    }
+                    SHARED_WRITE_END;
+                }
+                SHARED_WRITE_END;
+            }
+            release_object( thread );
+        }
+        if (old_input_shm->active && (thread = get_window_thread( old_input_shm->active )))
+        {
+            if (thread == thread_from)
+            {
+                SHARED_WRITE_BEGIN( old_input_shm, input_shm_t )
+                {
+                    input_shm_t *old_shared = shared;
+                    SHARED_WRITE_BEGIN( input_shm, input_shm_t )
+                    {
+                        shared->active = old_shared->active;
+                        old_shared->active = 0;
+                    }
+                    SHARED_WRITE_END;
+                }
+                SHARED_WRITE_END;
+            }
+            release_object( thread );
+        }
+        assign_thread_input( thread_from, input );
+        release_object( input );
+    }
 }
 
 
@@ -2334,7 +2356,6 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
         msg->lparam    = 0;
         msg->x         = x;
         msg->y         = y;
-        msg->not_mergeable = !!(flags & MOUSEEVENTF_MOVE_NOCOALESCE);
         if (origin == IMO_INJECTED) msg_data->flags = LLMHF_INJECTED;
 
         /* specify a sender only when sending the last message */
@@ -3820,7 +3841,6 @@ DECL_HANDLER(attach_thread_input)
 {
     struct thread *thread_from = get_thread_from_id( req->tid_from );
     struct thread *thread_to = get_thread_from_id( req->tid_to );
-    struct desktop *desktop_from = NULL, *desktop_to = NULL;
 
     if (!thread_from || !thread_to)
     {
@@ -3828,22 +3848,26 @@ DECL_HANDLER(attach_thread_input)
         if (thread_to) release_object( thread_to );
         return;
     }
-    if (!(desktop_from = get_thread_desktop( thread_from, 0 ))) goto failed;
-    if (!(desktop_to = get_thread_desktop( thread_to, 0 ))) goto failed;
-
-    if ((thread_to == current || thread_from == current) &&
-        !current->queue && !init_thread_queue( current ))
-        goto failed;
-
-    if (desktop_from != desktop_to) set_error( STATUS_INVALID_PARAMETER );
-    else if (!thread_to->queue || !thread_from->queue) set_error( STATUS_INVALID_PARAMETER );
-    else if (thread_from == thread_to) set_error( STATUS_ACCESS_DENIED );
-    else if (req->attach) attach_thread_input( thread_from->queue, thread_to->queue );
-    else detach_thread_input( thread_from->queue, thread_to->queue, desktop_from );
-
-failed:
-    if (desktop_to) release_object( desktop_to );
-    if (desktop_from) release_object( desktop_from );
+    if (thread_from != thread_to)
+    {
+        if (req->attach)
+        {
+            if ((thread_to->queue || thread_to == current) &&
+                (thread_from->queue || thread_from == current))
+                attach_thread_input( thread_from, thread_to );
+            else
+                set_error( STATUS_INVALID_PARAMETER );
+        }
+        else
+        {
+            if (thread_from->queue && thread_to->queue &&
+                thread_from->queue->input == thread_to->queue->input)
+                detach_thread_input( thread_from );
+            else
+                set_error( STATUS_ACCESS_DENIED );
+        }
+    }
+    else set_error( STATUS_ACCESS_DENIED );
     release_object( thread_from );
     release_object( thread_to );
 }

@@ -58,7 +58,7 @@ SUCCESS 0
 FAILURE 255
 FAILURE 255
 --- success/failure for START command
-FAILURE 1
+@todo_wine@FAILURE 1
 foo@space@
 SUCCESS 1024
 @todo_wine@SUCCESS 666

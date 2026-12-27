@@ -2247,14 +2247,14 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
         RECT window_rect;
         HWND foreground;
 
-        if (!user_driver->pGetWindowStateUpdates( hwnd, &state_cmd, &swp_flags, &window_rect, &foreground )) goto unlock;
+        if (!user_driver->pGetWindowStateUpdates( hwnd, &state_cmd, &swp_flags, &window_rect, &foreground )) return 0;
         window_rect = map_rect_raw_to_virt( window_rect, get_thread_dpi() );
 
         if (foreground) set_foreground_window( foreground, FALSE, TRUE );
         switch (LOWORD(state_cmd))
         {
         case SC_RESTORE:
-            if (HIWORD(state_cmd) && !foreground) set_foreground_window( hwnd, FALSE, TRUE );
+            if (HIWORD(state_cmd)) NtUserSetActiveWindow( hwnd );
 
             /* make the win32 window restore to the current host window config */
             set_window_normal_placement( hwnd, window_rect );
@@ -2270,8 +2270,6 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
             break;
         }
 
-    unlock:
-        user_driver->pGetWindowStateUpdates( hwnd, NULL, NULL, NULL, NULL ); /* unlock the host state */
         return 0;
     }
     case WM_WINE_UPDATEWINDOWSTATE:
@@ -4092,6 +4090,10 @@ LRESULT WINAPI NtUserDispatchMessage( const MSG *msg )
 
             case SYSTEM_TIMER_TRACK_MOUSE:
                 update_mouse_tracking_info( msg->hwnd );
+                return 0;
+
+            case SYSTEM_TIMER_CAPTION_HOT:
+                check_caption_hot( msg->hwnd );
                 return 0;
         }
     }

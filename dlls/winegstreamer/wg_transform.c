@@ -105,11 +105,10 @@ static struct wg_transform *get_transform(wg_transform_t trans)
     return (struct wg_transform *)(ULONG_PTR)trans;
 }
 
-static void align_video_info_planes(MFVideoInfo *video_info, gsize plane_align, gint stride,
+static void align_video_info_planes(MFVideoInfo *video_info, gsize plane_align, guint stride,
         GstVideoInfo *info, GstVideoAlignment *align)
 {
     bool fix_nv12 = !plane_align && info->finfo->format == GST_VIDEO_FORMAT_NV12 && (info->width & 3) && (info->width & 3) != 3;
-    bool bottom_up = video_info->VideoFlags & MFVideoFlag_BottomUpLinearRep;
     const MFVideoArea *aperture = &video_info->MinimumDisplayAperture;
 
     gst_video_alignment_reset(align);
@@ -136,10 +135,6 @@ static void align_video_info_planes(MFVideoInfo *video_info, gsize plane_align, 
         gst_video_format_info_component(finfo, 0, comp);
         pixel_stride = finfo->pixel_stride[comp[0]];
 
-        bottom_up = stride < 0;
-        if (bottom_up)
-            stride = -stride;
-
         if (stride % pixel_stride)
             GST_ERROR("Stride %u not aligned to pixel size", stride);
         stride /= pixel_stride;
@@ -150,7 +145,7 @@ static void align_video_info_planes(MFVideoInfo *video_info, gsize plane_align, 
             align->padding_right += stride - width;
     }
 
-    if (bottom_up)
+    if (video_info->VideoFlags & MFVideoFlag_BottomUpLinearRep)
     {
         gsize top = align->padding_top;
         align->padding_top = align->padding_bottom;
@@ -176,7 +171,7 @@ static void align_video_info_planes(MFVideoInfo *video_info, gsize plane_align, 
         gst_video_info_align(info, align);
     }
 
-    if (bottom_up)
+    if (video_info->VideoFlags & MFVideoFlag_BottomUpLinearRep)
     {
         for (guint i = 0; i < ARRAY_SIZE(info->offset); ++i)
         {
@@ -1184,7 +1179,8 @@ static NTSTATUS copy_buffer(GstBuffer *buffer, struct wg_sample *sample, gsize *
     return STATUS_SUCCESS;
 }
 
-static void set_sample_flags_from_buffer(struct wg_sample *sample, GstBuffer *buffer, gsize total_size)
+static void set_sample_flags_from_buffer(struct wg_sample *sample, GstBuffer *buffer, gsize total_size,
+        const GstVideoInfo *video_info)
 {
     GstReferenceTimestampMeta *timestamps;
     GstCaps *transform_timestamp;
@@ -1193,9 +1189,53 @@ static void set_sample_flags_from_buffer(struct wg_sample *sample, GstBuffer *bu
     timestamps = gst_buffer_get_reference_timestamp_meta(buffer, transform_timestamp);
     gst_caps_unref(transform_timestamp);
 
-    if (timestamps)
+    /* for videos, prefer decoder output PTS over the preserved input timestamp */
+    if (video_info && GST_BUFFER_PTS_IS_VALID(buffer))
     {
-        /* GStreamer can overwrite our timestamps, so we use the wg-transform timestamps instead */
+        GstClockTime frame_duration = GST_CLOCK_TIME_NONE, max_duration = GST_SECOND;
+
+        if (video_info->fps_n > 0 && video_info->fps_d > 0)
+        {
+            frame_duration = gst_util_uint64_scale(GST_SECOND, video_info->fps_d, video_info->fps_n);
+            max_duration = 4 * frame_duration;
+        }
+
+        sample->flags |= WG_SAMPLE_FLAG_HAS_PTS | WG_SAMPLE_FLAG_PRESERVE_TIMESTAMPS;
+        sample->pts = GST_BUFFER_PTS(buffer) / 100;
+
+        /* Only trust the decoder's duration when it is plausible for one frame. avdec_wmv2 can
+         * output a duration of minutes for the first frame (Ninja Gaiden Sigma's 1080p WMV2
+         * movies: 129.7s), and games that wait for time + duration before reading the next video
+         * sample then never read video again: black movie with sound. */
+        if (GST_BUFFER_DURATION_IS_VALID(buffer) && GST_BUFFER_DURATION(buffer) > max_duration)
+        {
+            GST_INFO("Ignoring implausible decoder duration %" GST_TIME_FORMAT " (frame %" GST_TIME_FORMAT ").",
+                    GST_TIME_ARGS(GST_BUFFER_DURATION(buffer)), GST_TIME_ARGS(frame_duration));
+            if (frame_duration != GST_CLOCK_TIME_NONE)
+            {
+                sample->flags |= WG_SAMPLE_FLAG_HAS_DURATION;
+                sample->duration = frame_duration / 100;
+            }
+            else if (timestamps && timestamps->duration != GST_CLOCK_TIME_NONE && timestamps->duration <= max_duration)
+            {
+                sample->flags |= WG_SAMPLE_FLAG_HAS_DURATION;
+                sample->duration = timestamps->duration / 100;
+            }
+        }
+        else if (GST_BUFFER_DURATION_IS_VALID(buffer))
+        {
+            GstClockTime duration = GST_BUFFER_DURATION(buffer) / 100;
+
+            duration = (duration * sample->size) / total_size;
+            GST_BUFFER_DURATION(buffer) -= duration * 100;
+            GST_BUFFER_PTS(buffer) += duration * 100;
+
+            sample->flags |= WG_SAMPLE_FLAG_HAS_DURATION;
+            sample->duration = duration;
+        }
+    }
+    else if (timestamps)
+    {
         sample->flags |= WG_SAMPLE_FLAG_HAS_PTS | WG_SAMPLE_FLAG_PRESERVE_TIMESTAMPS;
         sample->pts = timestamps->timestamp / 100;
         if (timestamps->duration != GST_CLOCK_TIME_NONE)
@@ -1335,7 +1375,7 @@ static NTSTATUS read_transform_output_video(struct wg_sample *sample, GstBuffer 
     if (dst_buffer)
         gst_buffer_unref(dst_buffer);
 
-    set_sample_flags_from_buffer(sample, buffer, total_size);
+    set_sample_flags_from_buffer(sample, buffer, total_size, src_video_info);
 
     if (needs_copy)
         GST_WARNING("Copied %u bytes, sample %p, flags %#x", sample->size, sample, sample->flags);
@@ -1365,7 +1405,7 @@ static NTSTATUS read_transform_output(struct wg_sample *sample, GstBuffer *buffe
         return status;
     }
 
-    set_sample_flags_from_buffer(sample, buffer, total_size);
+    set_sample_flags_from_buffer(sample, buffer, total_size, NULL);
 
     if (needs_copy)
         GST_INFO("Copied %u bytes, sample %p, flags %#x", sample->size, sample, sample->flags);

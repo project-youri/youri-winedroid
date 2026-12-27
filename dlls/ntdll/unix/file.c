@@ -452,6 +452,28 @@ static BOOL xattr_exists( const char **path, int *filedes, const char *name )
 #endif
 
 
+static dev_t xattr_less_devs[16];
+static LONG xattr_less_count;
+
+static BOOL xattr_less( const struct stat *st )
+{
+    LONG i, count = min( ReadNoFence( &xattr_less_count ), (LONG)ARRAY_SIZE(xattr_less_devs) );
+
+    for (i = 0; i < count; i++) if (xattr_less_devs[i] == st->st_dev) return TRUE;
+    return FALSE;
+}
+
+static void set_xattr_less( const struct stat *st )
+{
+    LONG i;
+
+    if (!S_ISREG( st->st_mode ) && !S_ISDIR( st->st_mode )) return;
+    if (xattr_less( st )) return;
+    i = InterlockedIncrement( &xattr_less_count ) - 1;
+    if (i < (LONG)ARRAY_SIZE(xattr_less_devs)) xattr_less_devs[i] = st->st_dev;
+}
+
+
 static int xattr_get( const char *path, const char *name, void *value, size_t size )
 {
 #ifdef __APPLE__
@@ -1246,6 +1268,37 @@ done:
 }
 #endif
 
+#ifdef __linux__
+static BOOLEAN dir_folds_case( int root_fd, const char *dir, int fd )
+{
+    struct statfs stfs;
+    struct stat st, folded;
+    const char *name;
+    char *flipped;
+    size_t i, len = strlen( dir );
+    BOOLEAN changed = FALSE, ret = FALSE;
+
+    if (fstatfs( fd, &stfs ) == -1) return FALSE;
+    if (stfs.f_type != 0x65735546 && stfs.f_type != 0x5dca2df5) return FALSE;
+    while (len > 1 && dir[len - 1] == '/') len--;
+    for (name = dir + len; name > dir && name[-1] != '/'; name--) ;
+    if (name == dir + len || !(flipped = malloc( len + 1 ))) return FALSE;
+    memcpy( flipped, dir, len );
+    flipped[len] = 0;
+    for (i = name - dir; i < len; i++)
+    {
+        if (flipped[i] >= 'a' && flipped[i] <= 'z') flipped[i] -= 'a' - 'A';
+        else if (flipped[i] >= 'A' && flipped[i] <= 'Z') flipped[i] += 'a' - 'A';
+        else continue;
+        changed = TRUE;
+    }
+    if (changed && !fstat( fd, &st ) && !fstatat( root_fd, flipped, &folded, 0 ))
+        ret = st.st_dev == folded.st_dev && st.st_ino == folded.st_ino;
+    free( flipped );
+    return ret;
+}
+#endif
+
 /***********************************************************************
  *           get_dir_case_sensitivity_stat
  *
@@ -1319,6 +1372,10 @@ static BOOLEAN get_dir_case_sensitivity_stat( int root_fd, const char *dir )
     else if (fstatfs( fd, &stfs ) == 0 &&                          /* CIOPFS is case insensitive.  Instead of */
              stfs.f_type == 0x65735546 /* FUSE_SUPER_MAGIC */ &&   /* parsing mtab to discover if the FUSE FS */
              fstatat( fd, ".ciopfs", &st, AT_NO_AUTOMOUNT ) == 0)  /* is CIOPFS, look for .ciopfs in the dir. */
+    {
+        sens = FALSE;
+    }
+    else if (dir_folds_case( root_fd, dir, fd ))
     {
         sens = FALSE;
     }
@@ -1432,6 +1489,12 @@ static ULONG hash_short_file_name( const WCHAR *name, int length, LPWSTR buffer 
             *dst++ = is_invalid_dos_char(*ext) ? '_' : *ext;
     }
     return dst - buffer;
+}
+
+
+static BOOLEAN is_hashed_short_name( const WCHAR *name, int length )
+{
+    return length >= 8 && name[4] == '~';
 }
 
 
@@ -1671,6 +1734,31 @@ static BOOL fd_is_mount_point( int fd, const struct stat *st )
 static unsigned int server_get_unix_name( HANDLE handle, char **unix_name );
 
 
+static BOOL is_wine_unix_name( const char *name )
+{
+    return strstr( name, "/lib/wine/" ) || strstr( name, "/lib64/wine/" ) || strstr( name, "/share/wine/" );
+}
+
+static BOOL is_wine_install_path( const char *path )
+{
+    char *real = realpath( path, NULL );
+    BOOL ret = real && is_wine_unix_name( real );
+
+    free( real );
+    return ret;
+}
+
+static BOOL is_wine_install_fd( int fd )
+{
+    char link[32], target[PATH_MAX];
+    ssize_t len;
+
+    snprintf( link, sizeof(link), "/proc/self/fd/%d", fd );
+    if ((len = readlink( link, target, sizeof(target) - 1 )) <= 0) return FALSE;
+    target[len] = 0;
+    return is_wine_unix_name( target );
+}
+
 /* get the stat info and file attributes for a file (by file descriptor) */
 static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
                              struct stat *st, ULONG *attr, ULONG *reparse_tag )
@@ -1683,6 +1771,8 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
     ret = fstat( fd, st );
     if (ret == -1) return ret;
     *attr |= get_file_attributes( st );
+    if ((*attr & FILE_ATTRIBUTE_READONLY) && S_ISREG( st->st_mode ) && is_wine_install_fd( fd ))
+        *attr &= ~FILE_ATTRIBUTE_READONLY;
     if (reparse_tag) *reparse_tag = 0;
     /* consider mount points to be reparse points (IO_REPARSE_TAG_MOUNT_POINT) */
     if (options & FILE_OPEN_REPARSE_POINT)
@@ -1694,11 +1784,18 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
         }
     }
 
+    if (xattr_less( st )) return ret;
+
     attr_len = xattr_fget( fd, XATTR_REPARSE, buffer, sizeof(buffer) );
     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
     {
         *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
         if (reparse_tag) memcpy( reparse_tag, buffer, sizeof(ULONG) );
+    }
+    else if (attr_len == -1 && errno == ENOTSUP)
+    {
+        set_xattr_less( st );
+        return ret;
     }
 
     attr_len = xattr_fget( fd, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
@@ -1833,12 +1930,26 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
         free( parent_path );
     }
     *attr |= get_file_attributes( st );
+    if ((*attr & FILE_ATTRIBUTE_READONLY) && S_ISREG( st->st_mode ) && is_wine_install_path( path ))
+        *attr &= ~FILE_ATTRIBUTE_READONLY;
+
+    if (xattr_less( st ))
+    {
+        if (is_hidden_file( path )) *attr |= FILE_ATTRIBUTE_HIDDEN;
+        return ret;
+    }
 
     attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
     {
         *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
         if (reparse_tag) memcpy( reparse_tag, buffer, sizeof(ULONG) );
+    }
+    else if (attr_len == -1 && errno == ENOTSUP)
+    {
+        set_xattr_less( st );
+        if (is_hidden_file( path )) *attr |= FILE_ATTRIBUTE_HIDDEN;
+        return ret;
     }
 
     attr_len = xattr_get( path, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
@@ -2647,13 +2758,22 @@ static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, const ch
  * Read a single file from a directory by determining whether the file
  * identified by mask exists using stat.
  */
-static NTSTATUS read_directory_data_stat( struct dir_data *data, const char *unix_name )
+static NTSTATUS read_directory_data_stat( struct dir_data *data, const char *unix_name,
+                                          const UNICODE_STRING *mask )
 {
+    char cwd[PATH_MAX];
     struct stat st;
 
+    if (stat( unix_name, &st ) == -1)
+    {
+        if (errno != ENOENT || is_hashed_short_name( mask->Buffer, mask->Length / sizeof(WCHAR) ))
+            return STATUS_NO_SUCH_FILE;
+        if (!getcwd( cwd, sizeof(cwd) ) || get_dir_case_sensitivity( AT_FDCWD, cwd ))
+            return STATUS_NO_SUCH_FILE;
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
     /* if the file system is not case sensitive we can't find the actual name through stat() */
     if (!get_dir_case_sensitivity( AT_FDCWD, "." )) return STATUS_NO_SUCH_FILE;
-    if (stat( unix_name, &st ) == -1) return STATUS_NO_SUCH_FILE;
 
     TRACE( "found %s\n", debugstr_a(unix_name) );
 
@@ -2716,7 +2836,8 @@ static NTSTATUS read_directory_data( struct dir_data *data, int fd, const UNICOD
 #ifdef HAVE_GETATTRLIST
             if (!(status = read_directory_data_getattrlist( data, unix_name ))) return status;
 #endif
-            if (!(status = read_directory_data_stat( data, unix_name ))) return status;
+            if (!(status = read_directory_data_stat( data, unix_name, mask ))) return status;
+            if (status == STATUS_OBJECT_NAME_NOT_FOUND) return STATUS_SUCCESS;
         }
     }
 
@@ -3112,6 +3233,8 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
             close( fd );
         }
         /* fall through to normal handling */
+        if (!is_hashed_short_name( name, length ) && !get_dir_case_sensitivity( root_fd, unix_name ))
+            goto not_found;
     }
 #endif /* VFAT_IOCTL_READDIR_BOTH */
 
@@ -7150,8 +7273,11 @@ NTSTATUS WINAPI NtDeviceIoControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUT
     }
 
     if (status == STATUS_NOT_SUPPORTED || status == STATUS_BAD_DEVICE_TYPE)
-        return server_ioctl_file( handle, event, apc, apc_context, io, code,
-                                  in_buffer, in_size, out_buffer, out_size );
+    {
+        status = server_ioctl_file( handle, event, apc, apc_context, io, code,
+                                    in_buffer, in_size, out_buffer, out_size );
+        if (device == FILE_DEVICE_BEEP || device == FILE_DEVICE_NETWORK) sock_server_ioctl_done( code );
+    }
     return status;
 }
 

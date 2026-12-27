@@ -72,12 +72,23 @@
 #include "wine/debug.h"
 #include "unix_private.h"
 
+#include "esync.h"
 #include "fsync.h"
+
+#ifdef __ANDROID__
+#include "../../../android/ntsync_android/ntsync_wine_glue.h"
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(sync);
 
 HANDLE keyed_event = 0;
 int inproc_device_fd = -1;
+/* 1 only when the server reported userspace ntsync (NTSYNC_ANDROID_USED_BY_SERVER,
+ * i.e. WINENTSYNC=1); inproc_device_fd is a dummy 0 then, not a /dev/ntsync fd */
+int ntsync_userspace = 0;
+/* 1 only when the server chose an ntsync backend under WINENTSYNC=1; makes
+ * do_esync() step aside (see esync.c). Never set without WINENTSYNC. */
+int ntsync_opt_in_active = 0;
 
 static const char *debugstr_timeout( const LARGE_INTEGER *timeout )
 {
@@ -312,8 +323,179 @@ static unsigned int validate_open_object_attributes( const OBJECT_ATTRIBUTES *at
 
 #ifdef NTSYNC_IOC_EVENT_READ
 
+#ifdef __ANDROID__
+/* Userspace ntsync (libntsync_android): same semantics as the kernel ioctls,
+ * but objects are uint32 handles in a shared-memory region instead of fds. */
+
+static NTSTATUS userspace_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
+{
+    uint32_t prev = count;
+    int ret = ntsync_sem_release( obj, &prev );
+    if (ret == -EOVERFLOW) return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
+    if (ret) return errno_to_status( -ret );
+    if (prev_count) *prev_count = prev;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS userspace_query_semaphore_obj( int obj, SEMAPHORE_BASIC_INFORMATION *info )
+{
+    struct ntsync_sem_args args = {0};
+    int ret = ntsync_sem_read( obj, &args );
+    if (ret) return errno_to_status( -ret );
+    info->CurrentCount = args.count;
+    info->MaximumCount = args.max;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS userspace_set_event_obj( int obj, LONG *prev_state )
+{
+    uint32_t prev;
+    int ret = ntsync_event_set( obj, &prev );
+    if (ret) return errno_to_status( -ret );
+    if (prev_state) *prev_state = prev;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS userspace_reset_event_obj( int obj, LONG *prev_state )
+{
+    uint32_t prev;
+    int ret = ntsync_event_reset( obj, &prev );
+    if (ret) return errno_to_status( -ret );
+    if (prev_state) *prev_state = prev;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS userspace_pulse_event_obj( int obj, LONG *prev_state )
+{
+    uint32_t prev;
+    int ret = ntsync_event_pulse( obj, &prev );
+    if (ret) return errno_to_status( -ret );
+    if (prev_state) *prev_state = prev;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS userspace_query_event_obj( int obj, EVENT_BASIC_INFORMATION *info )
+{
+    struct ntsync_event_args args = {0};
+    int ret = ntsync_event_read( obj, &args );
+    if (ret) return errno_to_status( -ret );
+    info->EventType = args.manual ? NotificationEvent : SynchronizationEvent;
+    info->EventState = args.signaled;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS userspace_release_mutex_obj( int obj, LONG *prev_count )
+{
+    struct ntsync_mutex_args args = {.owner = GetCurrentThreadId()};
+    int ret = ntsync_mutex_unlock( obj, &args );
+    if (ret == -EOVERFLOW) return STATUS_MUTANT_LIMIT_EXCEEDED;
+    if (ret == -EPERM) return STATUS_MUTANT_NOT_OWNED;
+    if (ret) return errno_to_status( -ret );
+    if (prev_count) *prev_count = 1 - args.count;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS userspace_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
+{
+    struct ntsync_mutex_args args = {0};
+    int ret = ntsync_mutex_read( obj, &args );
+    if (ret == -EOWNERDEAD)
+    {
+        info->AbandonedState = TRUE;
+        info->OwnedByCaller = FALSE;
+        info->CurrentCount = 1;
+        return STATUS_SUCCESS;
+    }
+    if (ret) return errno_to_status( -ret );
+    info->AbandonedState = FALSE;
+    info->OwnedByCaller = (args.owner == GetCurrentThreadId());
+    info->CurrentCount = 1 - args.count;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS userspace_wait_objs( DWORD count, const int *objs, WAIT_TYPE type,
+                                     int alert_fd, const LARGE_INTEGER *timeout )
+{
+    struct ntsync_wait_args args = {0};
+    int distinct_objs[NTSYNC_MAX_WAIT_COUNT];
+    DWORD first_index[NTSYNC_MAX_WAIT_COUNT];
+    DWORD i, j, distinct = 0;
+    struct timespec now;
+    int ret;
+
+    if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)
+    {
+        args.timeout = ~(uint64_t)0;
+    }
+    else if (timeout->QuadPart <= 0)
+    {
+        clock_gettime( CLOCK_MONOTONIC, &now );
+        args.timeout = ((ULONGLONG)now.tv_sec * NSECPERSEC) + now.tv_nsec + (-timeout->QuadPart * 100);
+    }
+    else
+    {
+        args.timeout = (timeout->QuadPart * 100) - (SECS_1601_TO_1970 * NSECPERSEC);
+        args.flags |= NTSYNC_WAIT_REALTIME;
+    }
+
+    args.objs = (uintptr_t)objs;
+    args.count = count;
+    args.owner = GetCurrentThreadId();
+    args.index = ~0u;
+    args.alert = alert_fd;
+
+    if ((type != WaitAll || count == 1) && count <= NTSYNC_MAX_WAIT_COUNT)
+    {
+        /* The kernel driver accepts the same object more than once in a wait-any
+         * and reports the lowest index; the userspace library rejects that with
+         * EINVAL. Wait on each object once and map the index back. */
+        for (i = 0; i < count; i++)
+        {
+            for (j = 0; j < distinct; j++) if (distinct_objs[j] == objs[i]) break;
+            if (j < distinct) continue;
+            distinct_objs[distinct] = objs[i];
+            first_index[distinct++] = i;
+        }
+        if (distinct < count)
+        {
+            args.objs = (uintptr_t)distinct_objs;
+            args.count = distinct;
+        }
+    }
+
+    if (type != WaitAll || count == 1) ret = ntsync_wait_any( &args );
+    else ret = ntsync_wait_all( &args );
+
+    if (args.count < count && (!ret || ret == -EOWNERDEAD))
+    {
+        if (args.index < args.count) args.index = first_index[args.index];
+        else if (args.index == args.count) args.index = count;
+    }
+
+    if (!ret)
+    {
+        if (args.index == count)
+        {
+            static const LARGE_INTEGER zero_timeout;
+
+            ret = server_wait( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, &zero_timeout );
+            assert( ret == STATUS_USER_APC );
+            return ret;
+        }
+
+        return type != WaitAll ? args.index : 0;
+    }
+    if (ret == -EOWNERDEAD) return STATUS_ABANDONED + (type != WaitAll ? args.index : 0);
+    if (ret == -ETIMEDOUT) return STATUS_TIMEOUT;
+    return errno_to_status( -ret );
+}
+#endif  /* __ANDROID__ */
+
 static NTSTATUS linux_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
 {
+#ifdef __ANDROID__
+    if (ntsync_userspace) return userspace_release_semaphore_obj( obj, count, prev_count );
+#endif
     if (ioctl( obj, NTSYNC_IOC_SEM_RELEASE, &count ) < 0)
     {
         if (errno == EOVERFLOW) return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
@@ -325,6 +507,9 @@ static NTSTATUS linux_release_semaphore_obj( int obj, ULONG count, ULONG *prev_c
 
 static NTSTATUS linux_query_semaphore_obj( int obj, SEMAPHORE_BASIC_INFORMATION *info )
 {
+#ifdef __ANDROID__
+    if (ntsync_userspace) return userspace_query_semaphore_obj( obj, info );
+#endif
     struct ntsync_sem_args args = {0};
     if (ioctl( obj, NTSYNC_IOC_SEM_READ, &args ) < 0) return errno_to_status( errno );
     info->CurrentCount = args.count;
@@ -334,6 +519,9 @@ static NTSTATUS linux_query_semaphore_obj( int obj, SEMAPHORE_BASIC_INFORMATION 
 
 static NTSTATUS linux_set_event_obj( int obj, LONG *prev_state )
 {
+#ifdef __ANDROID__
+    if (ntsync_userspace) return userspace_set_event_obj( obj, prev_state );
+#endif
     __u32 prev;
     if (ioctl( obj, NTSYNC_IOC_EVENT_SET, &prev ) < 0) return errno_to_status( errno );
     if (prev_state) *prev_state = prev;
@@ -342,6 +530,9 @@ static NTSTATUS linux_set_event_obj( int obj, LONG *prev_state )
 
 static NTSTATUS linux_reset_event_obj( int obj, LONG *prev_state )
 {
+#ifdef __ANDROID__
+    if (ntsync_userspace) return userspace_reset_event_obj( obj, prev_state );
+#endif
     __u32 prev;
     if (ioctl( obj, NTSYNC_IOC_EVENT_RESET, &prev ) < 0) return errno_to_status( errno );
     if (prev_state) *prev_state = prev;
@@ -350,6 +541,9 @@ static NTSTATUS linux_reset_event_obj( int obj, LONG *prev_state )
 
 static NTSTATUS linux_pulse_event_obj( int obj, LONG *prev_state )
 {
+#ifdef __ANDROID__
+    if (ntsync_userspace) return userspace_pulse_event_obj( obj, prev_state );
+#endif
     __u32 prev;
     if (ioctl( obj, NTSYNC_IOC_EVENT_PULSE, &prev ) < 0) return errno_to_status( errno );
     if (prev_state) *prev_state = prev;
@@ -358,6 +552,9 @@ static NTSTATUS linux_pulse_event_obj( int obj, LONG *prev_state )
 
 static NTSTATUS linux_query_event_obj( int obj, EVENT_BASIC_INFORMATION *info )
 {
+#ifdef __ANDROID__
+    if (ntsync_userspace) return userspace_query_event_obj( obj, info );
+#endif
     struct ntsync_event_args args = {0};
     if (ioctl( obj, NTSYNC_IOC_EVENT_READ, &args ) < 0) return errno_to_status( errno );
     info->EventType = args.manual ? NotificationEvent : SynchronizationEvent;
@@ -367,6 +564,9 @@ static NTSTATUS linux_query_event_obj( int obj, EVENT_BASIC_INFORMATION *info )
 
 static NTSTATUS linux_release_mutex_obj( int obj, LONG *prev_count )
 {
+#ifdef __ANDROID__
+    if (ntsync_userspace) return userspace_release_mutex_obj( obj, prev_count );
+#endif
     struct ntsync_mutex_args args = {.owner = GetCurrentThreadId()};
     if (ioctl( obj, NTSYNC_IOC_MUTEX_UNLOCK, &args ) < 0)
     {
@@ -380,6 +580,9 @@ static NTSTATUS linux_release_mutex_obj( int obj, LONG *prev_count )
 
 static NTSTATUS linux_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
 {
+#ifdef __ANDROID__
+    if (ntsync_userspace) return userspace_query_mutex_obj( obj, info );
+#endif
     struct ntsync_mutex_args args = {0};
     if (ioctl( obj, NTSYNC_IOC_MUTEX_READ, &args ) < 0)
     {
@@ -401,6 +604,9 @@ static NTSTATUS linux_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
 static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_TYPE type,
                                  int alert_fd, const LARGE_INTEGER *timeout )
 {
+#ifdef __ANDROID__
+    if (ntsync_userspace) return userspace_wait_objs( count, objs, type, alert_fd, timeout );
+#endif
     struct ntsync_wait_args args = {0};
     unsigned long request;
     struct timespec now;
@@ -636,7 +842,8 @@ static void release_inproc_sync( struct inproc_sync *sync )
     LONG ref = InterlockedDecrement( &sync->refcount );
 
     assert( ref >= 0 );
-    if (!ref) close( fd );
+    /* userspace ntsync objects are owned by the server; nothing to close */
+    if (!ref && !ntsync_userspace) close( fd );
 }
 
 static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
@@ -677,8 +884,13 @@ static NTSTATUS get_server_inproc_sync( HANDLE handle, struct inproc_sync *sync 
         {
             obj_handle_t fd_handle;
             sync->refcount = 1;
-            sync->fd = wine_server_receive_fd( &fd_handle );
-            assert( wine_server_ptr_handle(fd_handle) == handle );
+            /* userspace ntsync object handle is passed in sync_shm_idx */
+            if (ntsync_userspace) sync->fd = reply->sync_shm_idx;
+            else
+            {
+                sync->fd = wine_server_receive_fd( &fd_handle );
+                assert( wine_server_ptr_handle(fd_handle) == handle );
+            }
             sync->access = reply->access;
             sync->type = reply->type;
             sync->closed = 0;
@@ -770,6 +982,11 @@ void close_inproc_sync( HANDLE handle )
         fsync_close( handle );
         return;
     }
+    else if (do_esync())
+    {
+        esync_close ( handle );
+        return;
+    }
     if (inproc_device_fd < 0) return;
     if ((cache = get_cached_inproc_sync( handle )))
     {
@@ -786,6 +1003,7 @@ static NTSTATUS inproc_release_semaphore( HANDLE handle, ULONG count, ULONG *pre
     NTSTATUS ret;
 
     if (do_fsync()) return fsync_release_semaphore( handle, count, prev_count );
+    if (do_esync()) return esync_release_semaphore( handle, count, prev_count );
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_SEMAPHORE, SEMAPHORE_MODIFY_STATE, &stack, &sync ))) return ret;
@@ -800,6 +1018,7 @@ static NTSTATUS inproc_query_semaphore( HANDLE handle, SEMAPHORE_BASIC_INFORMATI
     NTSTATUS ret;
 
     if (do_fsync()) return fsync_query_semaphore( handle, info );
+    if (do_esync()) return esync_query_semaphore( handle, info, NULL );
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_SEMAPHORE, SEMAPHORE_QUERY_STATE, &stack, &sync ))) return ret;
@@ -814,6 +1033,7 @@ static NTSTATUS inproc_set_event( HANDLE handle, LONG *prev_state )
     NTSTATUS ret;
 
     if (do_fsync()) return fsync_set_event( handle, prev_state );
+    if (do_esync()) return esync_set_event( handle );
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
@@ -828,6 +1048,7 @@ static NTSTATUS inproc_reset_event( HANDLE handle, LONG *prev_state )
     NTSTATUS ret;
 
     if (do_fsync()) return fsync_reset_event( handle, prev_state );
+    if (do_esync()) return esync_reset_event( handle );
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
@@ -842,6 +1063,7 @@ static NTSTATUS inproc_pulse_event( HANDLE handle, LONG *prev_state )
     NTSTATUS ret;
 
     if (do_fsync()) return fsync_pulse_event( handle, prev_state );
+    if (do_esync()) return esync_pulse_event( handle );
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
@@ -856,6 +1078,7 @@ static NTSTATUS inproc_query_event( HANDLE handle, EVENT_BASIC_INFORMATION *info
     NTSTATUS ret;
 
     if (do_fsync()) return fsync_query_event( handle, info );
+    if (do_esync()) return esync_query_event( handle, info, NULL );
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_QUERY_STATE, &stack, &sync ))) return ret;
@@ -870,6 +1093,7 @@ static NTSTATUS inproc_release_mutex( HANDLE handle, LONG *prev_count )
     NTSTATUS ret;
 
     if (do_fsync()) return fsync_release_mutex( handle, prev_count );
+    if (do_esync()) return esync_release_mutex( handle, prev_count );
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_MUTEX, 0, &stack, &sync ))) return ret;
@@ -884,6 +1108,7 @@ static NTSTATUS inproc_query_mutex( HANDLE handle, MUTANT_BASIC_INFORMATION *inf
     NTSTATUS ret;
 
     if (do_fsync()) return fsync_query_mutex( handle, info );
+    if (do_esync()) return esync_query_mutex( handle, info, NULL );
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_MUTEX, MUTANT_QUERY_STATE, &stack, &sync ))) return ret;
@@ -907,7 +1132,10 @@ int get_inproc_alert_fd(void)
         {
             if (!server_call_unlocked( req ))
             {
-                if (do_fsync()) fd = reply->fsync_shm_idx;
+                /* not cached in alert_fd, pthread_exit_wrapper() would close it as an fd (Valve 707bb01fbfc) */
+                if (do_fsync()) fd = reply->sync_shm_idx;
+                /* userspace ntsync alert event handle; valid in every process */
+                else if (ntsync_userspace) data->alert_fd = fd = reply->sync_shm_idx;
                 else
                 {
                     data->alert_fd = fd = wine_server_receive_fd( &token );
@@ -923,6 +1151,15 @@ int get_inproc_alert_fd(void)
     return fd;
 }
 
+/* Whether the thread's alert_fd is a file descriptor that pthread_exit_wrapper() may close. With userspace
+ * ntsync it caches the alert event's object index instead, and closing that number closed an unrelated
+ * fd at every thread exit (Android fdsan then aborts the fd's owner). Same problem Valve fixed for the
+ * fsync index in 707bb01fbfc (Paul Gofman). */
+BOOL inproc_alert_fd_is_fd(void)
+{
+    return !ntsync_userspace && !do_fsync();
+}
+
 static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
                              BOOLEAN alertable, const LARGE_INTEGER *timeout )
 {
@@ -931,6 +1168,7 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
     NTSTATUS ret;
 
     if (do_fsync()) return fsync_wait_objects( count, handles, type != WaitAll, alertable, timeout );
+    if (do_esync()) return esync_wait_objects( count, handles, type != WaitAll, alertable, timeout );
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
 
@@ -961,6 +1199,7 @@ static NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait,
     NTSTATUS ret;
 
     if (do_fsync()) return fsync_signal_and_wait( signal, wait, alertable, timeout );
+    if (do_esync()) return esync_signal_and_wait( signal, wait, alertable, timeout );
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
 
@@ -2329,6 +2568,256 @@ NTSTATUS WINAPI NtQueryTimer( HANDLE handle, TIMER_INFORMATION_CLASS class,
 }
 
 
+/* Sleep(0) / SwitchToThread storm throttle.
+ *
+ * A thread that does nothing but yield thousands of times in a row, with Sleep(0)
+ * or SwitchToThread, is an idle spinner (e.g. a worker polling a flag); on Windows
+ * that is cheap enough, here every NtYieldExecution is a sched_yield() plus two
+ * getrusage() and it pins a core. Only yields that did not switch are counted.
+ * Past the threshold each further one still yields, then sleeps briefly. A
+ * gap of more than SLEEP0_WINDOW between two of them, or any other sleep or wait
+ * with a non-zero timeout, starts a new run. The default threshold takes more
+ * than 100 ms of continuous spinning, so frame limiters and flag waits, which
+ * all wait or work at least once per frame, never get here.
+ *
+ * WINE_SLEEP0_THROTTLE=0 disables it, WINE_SLEEP0_THROTTLE=<iters>[,<usec>] sets
+ * the threshold and the sleep length.
+ *
+ * Work: the thread's own CPU time (CLOCK_THREAD_CPUTIME_ID) between two yields. A
+ * loop that yields a few times per frame while waiting on another thread and runs
+ * faster than SLEEP0_WINDOW per frame never started a new run, so every frame got
+ * the sleep (AIO DirectDraw at ~2800 fps capped to ~1460). An idle spinner also sees
+ * a gap of 20-100 us every 10-50 ms (interrupt and scheduler time charged to it), so
+ * one such gap must not end its run. A new run starts after more than
+ * SLEEP0_DEFAULT_BIG_USEC of work, or after two gaps of more than
+ * SLEEP0_DEFAULT_WORK_USEC less than SLEEP0_WORK_PERIOD apart (a frame loop).
+ * WINE_SLEEP0_THROTTLE=<iters>,<usec>,<work_us>,<big_us>; work_us 0 turns it off.
+ *
+ * WINE_SLEEP0_THROTTLE_SKIP: graphics APIs whose processes are never throttled, a
+ * comma list of dx7 dx8 dx9 dx10 dx11 dx12 gl vk, or "none"; default dx7 (DirectDraw
+ * loops run at thousands of fps with too little work per frame to be told apart from
+ * an idle spinner on fast devices). A process's API is the first in sleep0_apis whose
+ * DLL it has mapped (noted by sleep0_note_image() at image map time; Android maps
+ * images into anonymous memory, so /proc/self/maps has no DLL names).
+ */
+#define SLEEP0_DEFAULT_ITERS 50000  /* > 100 ms of uninterrupted Sleep(0) */
+#define SLEEP0_DEFAULT_USEC  250
+#define SLEEP0_WINDOW        (2 * TICKSPERSEC / 1000)  /* 2 ms */
+#define SLEEP0_DEFAULT_WORK_USEC   50
+#define SLEEP0_DEFAULT_BIG_USEC    500
+#define SLEEP0_WORK_PERIOD         (2 * TICKSPERSEC / 1000)  /* 2 ms */
+
+static pthread_once_t sleep0_once = PTHREAD_ONCE_INIT;
+static unsigned int sleep0_iters;
+static unsigned int sleep0_usec;
+static ULONGLONG sleep0_work_ns;
+static ULONGLONG sleep0_big_ns;
+
+static const struct
+{
+    const char *tag, *name, *dll[3];
+} sleep0_apis[] =
+{
+    /* order matters: wrappers load the API below them (d3d8 -> d3d9, d3d10 -> d3d11) */
+    { "dx7",  "DirectX 7",  { "ddraw.dll" } },
+    { "dx8",  "DirectX 8",  { "d3d8.dll" } },
+    { "dx12", "DirectX 12", { "d3d12.dll", "d3d12core.dll" } },
+    { "dx10", "DirectX 10", { "d3d10.dll", "d3d10_1.dll", "d3d10core.dll" } },
+    { "dx11", "DirectX 11", { "d3d11.dll" } },
+    { "dx9",  "DirectX 9",  { "d3d9.dll" } },
+    { "gl",   "OpenGL",     { "opengl32.dll" } },
+    { "vk",   "Vulkan",     { "vulkan-1.dll" } },
+};
+static char sleep0_skip_list[128];
+static int sleep0_skip;               /* this process is never throttled */
+static unsigned int sleep0_api_seen;  /* bit per sleep0_apis entry whose DLL was mapped */
+
+static void sleep0_init(void)
+{
+    const char *env = getenv( "WINE_SLEEP0_THROTTLE" );
+    unsigned long iters = SLEEP0_DEFAULT_ITERS, usec = SLEEP0_DEFAULT_USEC, work = SLEEP0_DEFAULT_WORK_USEC;
+    unsigned long big = SLEEP0_DEFAULT_BIG_USEC;
+    char *end;
+
+    if (env && *env)
+    {
+        iters = strtoul( env, &end, 10 );
+        if (*end == ',')
+        {
+            if (!(usec = strtoul( end + 1, &end, 10 ))) usec = SLEEP0_DEFAULT_USEC;
+            if (*end == ',')
+            {
+                work = strtoul( end + 1, &end, 10 );
+                if (*end == ',') big = strtoul( end + 1, NULL, 10 );
+            }
+        }
+    }
+    if (iters > 0x7fffffff) iters = 0x7fffffff;
+    if (usec > 100000) usec = 100000;
+    sleep0_iters = iters;
+    sleep0_usec = usec;
+    if (work > 1000000) work = 1000000;
+    sleep0_work_ns = (ULONGLONG)work * 1000;
+    if (big > 1000000) big = 1000000;
+    sleep0_big_ns = (ULONGLONG)big * 1000;
+    {
+        const char *skip = getenv( "WINE_SLEEP0_THROTTLE_SKIP" );
+        char *p;
+
+        if (!skip) skip = "dx7";
+        if (!strcmp( skip, "none" )) skip = "";
+        snprintf( sleep0_skip_list, sizeof(sleep0_skip_list), "%s", skip );
+        for (p = sleep0_skip_list; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
+    }
+    if (env) TRACE( "WINE_SLEEP0_THROTTLE %lu iterations, %lu us, work %lu us, big work %lu us\n", iters, usec, work, big );
+}
+
+static BOOL sleep0_name_eq( const char *a, const char *b )
+{
+    for (; *a && *b; a++, b++)
+    {
+        char ca = (*a >= 'A' && *a <= 'Z') ? *a + 'a' - 'A' : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? *b + 'a' - 'A' : *b;
+        if (ca != cb) return FALSE;
+    }
+    return !*a && !*b;
+}
+
+static BOOL sleep0_tag_listed( const char *tag )
+{
+    const char *p = sleep0_skip_list;
+    size_t len = strlen( tag );
+
+    while (*p)
+    {
+        while (*p == ',' || *p == ' ') p++;
+        if (!strncmp( p, tag, len ) && (!p[len] || p[len] == ',' || p[len] == ' ')) return TRUE;
+        while (*p && *p != ',') p++;
+    }
+    return FALSE;
+}
+
+/* called for every image mapped into the process */
+void sleep0_note_image( const UNICODE_STRING *nt_name )
+{
+    const WCHAR *p, *end, *name;
+    char buf[32];
+    unsigned int j, k, len;
+
+    if (!nt_name || !nt_name->Buffer) return;
+    end = nt_name->Buffer + nt_name->Length / sizeof(WCHAR);
+    for (name = p = nt_name->Buffer; p < end; p++) if (*p == '\\' || *p == '/') name = p + 1;
+    if (!(len = end - name) || len >= sizeof(buf)) return;
+    for (k = 0; k < len; k++)
+    {
+        if (name[k] > 0x7f) return;
+        buf[k] = name[k];
+    }
+    buf[len] = 0;
+    for (j = 0; j < ARRAY_SIZE(sleep0_apis); j++)
+        for (k = 0; k < ARRAY_SIZE(sleep0_apis[j].dll) && sleep0_apis[j].dll[k]; k++)
+            if (sleep0_name_eq( buf, sleep0_apis[j].dll[k] ))
+                __atomic_fetch_or( &sleep0_api_seen, 1u << j, __ATOMIC_RELAXED );
+}
+
+/* index into sleep0_apis of the process's graphics API; -1 if none was mapped */
+static int sleep0_process_api(void)
+{
+    unsigned int seen = __atomic_load_n( &sleep0_api_seen, __ATOMIC_RELAXED ), j;
+
+    for (j = 0; j < ARRAY_SIZE(sleep0_apis); j++) if (seen & (1u << j)) return j;
+    return -1;
+}
+
+/* called when a thread reaches the throttle; TRUE if this process is never throttled */
+static BOOL sleep0_skip_api(void)
+{
+    static BOOL reported;
+    int api;
+
+    if (sleep0_skip) return TRUE;
+    if (!sleep0_skip_list[0]) return FALSE;
+    api = sleep0_process_api();
+    if (api >= 0 && sleep0_tag_listed( sleep0_apis[api].tag ))
+    {
+        sleep0_skip = 1;
+        MESSAGE( "wine: Sleep(0) throttle off in this process: %s (%s is in WINE_SLEEP0_THROTTLE_SKIP=%s)\n",
+                 sleep0_apis[api].name, sleep0_apis[api].tag, sleep0_skip_list );
+        return TRUE;
+    }
+    if (!reported)
+    {
+        reported = TRUE;
+        MESSAGE( "wine: Sleep(0) throttle on in this process: %s (WINE_SLEEP0_THROTTLE_SKIP=%s)\n",
+                 api >= 0 ? sleep0_apis[api].name : "no graphics API", sleep0_skip_list );
+    }
+    return FALSE;
+}
+
+static inline void sleep0_reset( const LARGE_INTEGER *timeout )
+{
+    if (!timeout || timeout->QuadPart) ntdll_get_thread_data()->sleep0_count = 0;
+}
+
+/* called after each yield that did not switch */
+static void sleep0_throttle(void)
+{
+    struct ntdll_thread_data *thread_data = ntdll_get_thread_data();
+    struct timespec ts;
+    ULONGLONG now;
+
+    pthread_once( &sleep0_once, sleep0_init );
+    if (!sleep0_iters) return;
+
+    now = monotonic_counter();
+    if (sleep0_work_ns && !clock_gettime( CLOCK_THREAD_CPUTIME_ID, &ts ))
+    {
+        ULONGLONG cpu = (ULONGLONG)ts.tv_sec * 1000000000 + ts.tv_nsec;
+        ULONGLONG work = cpu - thread_data->sleep0_cpu;
+
+        if (work > sleep0_work_ns)
+        {
+            if (work > sleep0_big_ns || now - thread_data->sleep0_work_last < SLEEP0_WORK_PERIOD)
+                thread_data->sleep0_count = 0;
+            thread_data->sleep0_work_last = now;
+        }
+        thread_data->sleep0_cpu = cpu;
+    }
+    if (now - thread_data->sleep0_last > SLEEP0_WINDOW) thread_data->sleep0_count = 0;
+    thread_data->sleep0_last = now;
+
+    if (thread_data->sleep0_count < sleep0_iters)
+    {
+        thread_data->sleep0_count++;
+        return;
+    }
+    if (thread_data->sleep0_count == sleep0_iters)
+    {
+        static BOOL warned;
+
+        if (sleep0_skip_api())
+        {
+            thread_data->sleep0_count = 0;
+            return;
+        }
+        thread_data->sleep0_count++;
+        TRACE( "thread %04x Sleep(0) storm after %u calls, sleeping %u us per call\n",
+               (int)GetCurrentThreadId(), sleep0_iters, sleep0_usec );
+        if (!warned)
+        {
+            warned = TRUE;
+            WARN( "thread %04x Sleep(0) storm, throttling\n", (int)GetCurrentThreadId() );
+        }
+    }
+
+    ts.tv_sec = 0;
+    ts.tv_nsec = sleep0_usec * 1000;
+    while (nanosleep( &ts, &ts ) == -1 && errno == EINTR);
+    /* measure the next gap from the end of our own sleep */
+    thread_data->sleep0_last = monotonic_counter();
+}
+
+
 /******************************************************************
  *		NtWaitForMultipleObjects (NTDLL.@)
  */
@@ -2340,6 +2829,7 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
     unsigned int ret;
 
     if (!count || count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER_1;
+    sleep0_reset( timeout );
     if (type != WaitAll && type != WaitAny) FIXME( "Unsupported wait type %u\n", type );
 
     if (TRACE_ON(sync))
@@ -2381,6 +2871,8 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
 
     TRACE( "handle %p, alertable %u, timeout %s\n", handle, alertable, debugstr_timeout(timeout) );
 
+    sleep0_reset( timeout );
+
     if ((ret = inproc_wait( 1, &handle, WaitAny, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
     {
         TRACE( "-> %#x\n", ret );
@@ -2409,6 +2901,7 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
     TRACE( "signal %p, wait %p, alertable %u, timeout %s\n", signal, wait, alertable, debugstr_timeout(timeout) );
 
     if (!signal) return STATUS_INVALID_HANDLE;
+    sleep0_reset( timeout );
 
     if ((ret = inproc_signal_and_wait( signal, wait, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
         return ret;
@@ -2426,6 +2919,19 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
  */
 NTSTATUS WINAPI NtYieldExecution(void)
 {
+    static int fast_yield = -1;
+
+    if (fast_yield < 0)
+    {
+        const char *e = getenv( "WINE_FAST_YIELD" );
+        fast_yield = e && atoi( e );
+    }
+    if (fast_yield)
+    {
+        usleep( 0 );
+        return STATUS_SUCCESS;
+    }
+
 #ifdef HAVE_SCHED_YIELD
 #ifdef RUSAGE_THREAD
     struct rusage u1, u2;
@@ -2436,7 +2942,11 @@ NTSTATUS WINAPI NtYieldExecution(void)
     sched_yield();
 #ifdef RUSAGE_THREAD
     if (!ret) ret = getrusage( RUSAGE_THREAD, &u2 );
-    if (!ret && u1.ru_nvcsw == u2.ru_nvcsw && u1.ru_nivcsw == u2.ru_nivcsw) return STATUS_NO_YIELD_PERFORMED;
+    if (!ret && u1.ru_nvcsw == u2.ru_nvcsw && u1.ru_nivcsw == u2.ru_nivcsw)
+    {
+        sleep0_throttle();
+        return STATUS_NO_YIELD_PERFORMED;
+    }
 #endif
     return STATUS_SUCCESS;
 #else
@@ -2455,9 +2965,16 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
     /* if alertable, we need to query the server */
     if (alertable)
     {
+        sleep0_reset( timeout );
         if (do_fsync())
         {
             NTSTATUS ret = fsync_wait_objects( 0, NULL, TRUE, TRUE, timeout );
+            if (ret != STATUS_NOT_IMPLEMENTED)
+                return ret;
+        }
+        else if (do_esync())
+        {
+            NTSTATUS ret = esync_wait_objects( 0, NULL, TRUE, TRUE, timeout );
             if (ret != STATUS_NOT_IMPLEMENTED)
                 return ret;
         }
@@ -2482,6 +2999,8 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
             NtQuerySystemTime( &now );
             when = now.QuadPart - when;
         }
+
+        sleep0_reset( timeout );
 
         /* Note that we yield after establishing the desired timeout, but
            we only care about the result of the yield for zero timeouts */

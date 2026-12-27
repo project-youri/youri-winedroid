@@ -261,7 +261,6 @@ static SYSTEM_LOGICAL_PROCESSOR_INFORMATION *logical_proc_info;
 static unsigned int logical_proc_info_len, logical_proc_info_alloc_len;
 static SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *logical_proc_info_ex;
 static unsigned int logical_proc_info_ex_size, logical_proc_info_ex_alloc_size;
-static SYSTEM_NUMA_INFORMATION numa_info;
 static ULONG_PTR system_cpu_mask;
 
 static pthread_mutex_t timezone_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -343,84 +342,10 @@ void copy_xstate( XSAVE_AREA_HEADER *dst, XSAVE_AREA_HEADER *src, UINT64 mask )
     }
 }
 
-static BOOL hack_hide_amd_cpu(void);
-
 static inline void do_cpuid( unsigned int ax, unsigned int cx, unsigned int *p )
 {
     __asm__ ( "cpuid" : "=a" (p[0]), "=b" (p[1]), "=c" (p[2]), "=d" (p[3]) : "a" (ax), "c" (cx) );
-    if (!ax && hack_hide_amd_cpu())
-    {
-        /* "GenuineIntel" */
-        p[1] = 0x756e6547;
-        p[2] = 0x6c65746e;
-        p[3] = 0x49656e69;
-    }
 }
-
-#ifdef __linux__
-#include <asm/prctl.h>
-#include <syscall.h>
-static inline int arch_prctl( int func, void *ptr ) { return syscall( __NR_arch_prctl, func, ptr ); }
-
-static BOOL hack_hide_amd_cpu(void)
-{
-    static int cached = -1;
-
-    if (cached == -1)
-    {
-        const char *env_str;
-        unsigned int regs[4];
-
-        cached = 0;
-        if ((env_str = getenv( "WINE_HIDE_AMD_CPU" )) && *env_str == '1')
-        {
-            do_cpuid( 0, 0, regs );
-            /* AuthenticAMD */
-            cached = (regs[1] == 0x68747541 && regs[2] == 0x444D4163 && regs[3] == 0x69746e65);
-            if (cached) ERR( "HACK: hiding AMD CPU.\n" );
-        }
-    }
-    return cached;
-}
-
-BOOL handle_cpuid_fault( ULONG_PTR *pc, ULONG_PTR *ax, ULONG_PTR *bx, ULONG_PTR *cx, ULONG_PTR *dx )
-{
-    const BYTE *p = (BYTE *)*pc;
-    unsigned int regs[4];
-
-    if (!hack_hide_amd_cpu()) return FALSE;
-    if (p[0] != 0xf || p[1] != 0xa2) return FALSE;
-
-    arch_prctl( ARCH_SET_CPUID, (void*)1 );
-    do_cpuid( *ax, *cx, regs );
-    *ax = regs[0];
-    *bx = regs[1];
-    *cx = regs[2];
-    *dx = regs[3];
-    arch_prctl( ARCH_SET_CPUID, 0 );
-    *pc += 2;
-    return TRUE;
-}
-
-void emulate_cpuid(void)
-{
-    if (hack_hide_amd_cpu() && arch_prctl( ARCH_SET_CPUID, 0 ))
-        ERR( "ARCH_SET_CPUID failed, err %d.\n", errno );
-}
-
-#else
-BOOL handle_cpuid_fault( ULONG_PTR *pc, ULONG_PTR *ax, ULONG_PTR *bx, ULONG_PTR *cx, ULONG_PTR *dx )
-{
-    return FALSE;
-}
-static BOOL hack_hide_amd_cpu(void)
-{
-    return FALSE;
-}
-void emulate_cpuid(void)
-{
-}
-#endif
 
 static inline UINT64 do_xgetbv( unsigned int cx )
 {
@@ -1931,8 +1856,6 @@ static pthread_once_t logical_proc_init_once = PTHREAD_ONCE_INIT;
 
 static void init_logical_proc_info(void)
 {
-    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *p;
-    unsigned numa_node_count = 0;
     NTSTATUS status;
 
     if ((status = create_logical_proc_info()))
@@ -1954,27 +1877,6 @@ static void init_logical_proc_info(void)
         logical_proc_info_ex_alloc_size = logical_proc_info_ex_size;
     }
     init_tsc_frequency();
-
-    if (logical_proc_info_ex)
-    {
-        p = logical_proc_info_ex;
-        while ((char *)p - (char *)logical_proc_info_ex < logical_proc_info_ex_size)
-        {
-            if (p->Relationship == RelationNumaNode || p->Relationship == RelationNumaNodeEx)
-            {
-                numa_info.ActiveProcessorsGroupAffinity[p->NumaNode.NodeNumber] = p->NumaNode.GroupMask;
-                ++numa_node_count;
-            }
-            p = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)((char *)p + p->Size);
-        }
-    }
-    if (!numa_node_count)
-    {
-        numa_node_count = 1;
-        numa_info.ActiveProcessorsGroupAffinity[0].Group = 0;
-        numa_info.ActiveProcessorsGroupAffinity[0].Mask = system_cpu_mask;
-    }
-    numa_info.HighestNodeNumber = numa_node_count - 1;
 }
 
 static void read_dev_urandom( void *buf, ULONG len )
@@ -3666,7 +3568,7 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
     {
         SYSTEM_BASIC_INFORMATION sbi;
 
-        virtual_get_system_info( &sbi, FALSE );
+        virtual_get_reported_system_info( &sbi, FALSE );
         len = sizeof(sbi);
         if (size == len)
         {
@@ -4047,28 +3949,6 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
         break;
     }
 
-    case SystemNumaProcessorMap:  /* 55 */
-    {
-        SYSTEM_NUMA_INFORMATION *ret_info = info;
-        ULONG data_size;
-
-        pthread_once( &logical_proc_init_once, init_logical_proc_info );
-
-        len = sizeof(ULONG);
-        if (size < len)
-        {
-            ret = STATUS_INFO_LENGTH_MISMATCH;
-            break;
-        }
-        ret_info->HighestNodeNumber = numa_info.HighestNodeNumber;
-        data_size = offsetof(SYSTEM_NUMA_INFORMATION, ActiveProcessorsGroupAffinity[numa_info.HighestNodeNumber + 1]);
-        if (size < data_size) break;
-        len = data_size;
-        memcpy( ret_info->ActiveProcessorsGroupAffinity, numa_info.ActiveProcessorsGroupAffinity,
-                sizeof (*numa_info.ActiveProcessorsGroupAffinity) * (numa_info.HighestNodeNumber + 1) );
-        break;
-    }
-
     case SystemExtendedProcessInformation:  /* 57 */
         ret = get_system_process_info( class, info, size, &len );
         break;
@@ -4098,7 +3978,7 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
     {
         SYSTEM_BASIC_INFORMATION sbi;
 
-        virtual_get_system_info( &sbi, is_wow64() );
+        virtual_get_reported_system_info( &sbi, is_wow64() );
         len = sizeof(sbi);
         if (size == len)
         {
@@ -4971,46 +4851,73 @@ NTSTATUS WINAPI NtPowerInformation( POWER_INFORMATION_LEVEL level, void *input, 
         if ((out_size / sizeof(PROCESSOR_POWER_INFORMATION)) < out_cpus) return STATUS_BUFFER_TOO_SMALL;
 #if defined(linux)
         {
+            static pthread_mutex_t power_info_mutex = PTHREAD_MUTEX_INITIALIZER;
+            static PROCESSOR_POWER_INFORMATION *cached_power;
+            static int cached_cpus;
+            static ULONGLONG cached_time;
             unsigned int val;
             char filename[128];
             FILE* f;
+            struct timespec ts;
+            ULONGLONG now;
 
-            for(i = 0; i < out_cpus; i++) {
-                snprintf(filename, sizeof(filename), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
-                f = fopen(filename, "r");
-                if (f && (fscanf(f, "%u", &val) == 1)) {
-                    cpu_power[i].MaxMhz = val / 1000;
-                    fclose(f);
-                    cpu_power[i].CurrentMhz = cpu_power[i].MaxMhz;
-                }
-                else {
-                    if(i == 0) {
-                        cpu_power[0].CurrentMhz = mhz_from_cpuinfo();
-                        if(cpu_power[0].CurrentMhz == 0)
-                            cpu_power[0].CurrentMhz = cannedMHz;
+            clock_gettime( CLOCK_MONOTONIC, &ts );
+            now = (ULONGLONG)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+
+            mutex_lock( &power_info_mutex );
+            if (cached_power && cached_cpus == out_cpus && now - cached_time < 500)
+                memcpy( cpu_power, cached_power, out_cpus * sizeof(*cpu_power) );
+            else
+            {
+                for(i = 0; i < out_cpus; i++) {
+                    snprintf(filename, sizeof(filename), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+                    f = fopen(filename, "r");
+                    if (f && (fscanf(f, "%u", &val) == 1)) {
+                        cpu_power[i].MaxMhz = val / 1000;
+                        fclose(f);
+                        cpu_power[i].CurrentMhz = cpu_power[i].MaxMhz;
+                    }
+                    else {
+                        if(i == 0) {
+                            cpu_power[0].CurrentMhz = mhz_from_cpuinfo();
+                            if(cpu_power[0].CurrentMhz == 0)
+                                cpu_power[0].CurrentMhz = cannedMHz;
+                        }
+                        else
+                            cpu_power[i].CurrentMhz = cpu_power[0].CurrentMhz;
+                        cpu_power[i].MaxMhz = cpu_power[i].CurrentMhz;
+                        if(f) fclose(f);
+                    }
+
+                    snprintf(filename, sizeof(filename), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", i);
+                    f = fopen(filename, "r");
+                    if(f && (fscanf(f, "%u", &val) == 1)) {
+                        cpu_power[i].MhzLimit = val / 1000;
+                        fclose(f);
                     }
                     else
-                        cpu_power[i].CurrentMhz = cpu_power[0].CurrentMhz;
-                    cpu_power[i].MaxMhz = cpu_power[i].CurrentMhz;
-                    if(f) fclose(f);
-                }
+                    {
+                        cpu_power[i].MhzLimit = cpu_power[i].MaxMhz;
+                        if(f) fclose(f);
+                    }
 
-                snprintf(filename, sizeof(filename), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", i);
-                f = fopen(filename, "r");
-                if(f && (fscanf(f, "%u", &val) == 1)) {
-                    cpu_power[i].MhzLimit = val / 1000;
-                    fclose(f);
+                    cpu_power[i].Number = i;
+                    cpu_power[i].MaxIdleState = 0;     /* FIXME */
+                    cpu_power[i].CurrentIdleState = 0; /* FIXME */
                 }
-                else
+                if (cached_cpus != out_cpus)
                 {
-                    cpu_power[i].MhzLimit = cpu_power[i].MaxMhz;
-                    if(f) fclose(f);
+                    free( cached_power );
+                    cached_power = malloc( out_cpus * sizeof(*cpu_power) );
+                    cached_cpus = cached_power ? out_cpus : 0;
                 }
-
-                cpu_power[i].Number = i;
-                cpu_power[i].MaxIdleState = 0;     /* FIXME */
-                cpu_power[i].CurrentIdleState = 0; /* FIXME */
+                if (cached_power)
+                {
+                    memcpy( cached_power, cpu_power, out_cpus * sizeof(*cpu_power) );
+                    cached_time = now;
+                }
             }
+            mutex_unlock( &power_info_mutex );
         }
 #elif defined(__FreeBSD__) || defined (__FreeBSD_kernel__) || defined(__DragonFly__)
         {

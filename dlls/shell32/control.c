@@ -641,7 +641,7 @@ static void    Control_DoInterface(CPanel* panel, HWND hWnd, HINSTANCE hInst)
     wc.hInstance = panel->hInst = hInst;
     wc.hIcon = LoadIconW( shell32_hInstance, MAKEINTRESOURCEW(IDI_SHELL_CONTROL_PANEL) );
     wc.hCursor = LoadCursorW( 0, (LPWSTR)IDC_ARROW );
-    wc.hbrBackground = GetStockObject(WHITE_BRUSH);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);  /* the window colour, dark with dark colours */
     wc.lpszMenuName = NULL;
     wc.lpszClassName = L"Shell_Control_WndClass";
     wc.hIconSm = LoadImageW( shell32_hInstance, MAKEINTRESOURCEW(IDI_SHELL_CONTROL_PANEL), IMAGE_ICON,

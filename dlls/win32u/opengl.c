@@ -3276,10 +3276,10 @@ static void import_semaphore( GLuint semaphore, GLenum type, void *handle )
     switch (type)
     {
     case GL_HANDLE_TYPE_OPAQUE_WIN32_EXT:
-        local = d3dkmt_open_sync( 0, handle, NULL, 0 );
+        local = d3dkmt_open_sync( 0, handle );
         break;
     case GL_HANDLE_TYPE_OPAQUE_WIN32_KMT_EXT:
-        local = d3dkmt_open_sync( PtrToUlong( handle ), NULL, NULL, 0 );
+        local = d3dkmt_open_sync( PtrToUlong( handle ), NULL );
         break;
     default: return set_gl_error( GL_INVALID_ENUM );
     }
@@ -3345,6 +3345,7 @@ static void display_funcs_init(void)
     USE_GL_FUNC(glBindBuffer)
     USE_GL_FUNC(glBindBufferBase)
     USE_GL_FUNC(glBindBufferRange)
+    USE_GL_FUNC(glBindFragDataLocation)
     USE_GL_FUNC(glBindFramebuffer)
     USE_GL_FUNC(glBindSampler)
     USE_GL_FUNC(glBlitFramebuffer)

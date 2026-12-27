@@ -100,6 +100,10 @@
 #include "unix_private.h"
 #include "wine/debug.h"
 
+#ifdef __ANDROID__
+#include "../../android/shm_utils/shm_utils.h"
+#endif
+
 WINE_DEFAULT_DEBUG_CHANNEL(virtual);
 WINE_DECLARE_DEBUG_CHANNEL(module);
 WINE_DECLARE_DEBUG_CHANNEL(virtual_ranges);
@@ -314,9 +318,15 @@ static void *address_space_start = (void *)0x110000; /* keep DOS area clear */
 static void *address_space_start = (void *)0x10000;
 #endif
 #ifdef _WIN64
+#ifdef __ANDROID__
+static void *address_space_limit = (void *)0x7fffff0000;  /* top of the total available address space */
+static void *user_space_limit    = (void *)0x7fffff0000;  /* top of the user address space */
+static void *working_set_limit   = (void *)0x7fffff0000;  /* top of the current working set */
+#else
 static void *address_space_limit = (void *)0x7fffffff0000;  /* top of the total available address space */
 static void *user_space_limit    = (void *)0x7fffffff0000;  /* top of the user address space */
 static void *working_set_limit   = (void *)0x7fffffff0000;  /* top of the current working set */
+#endif
 #else
 static void *address_space_limit = (void *)0xc0000000;
 static void *user_space_limit    = (void *)0x7fff0000;
@@ -324,6 +334,8 @@ static void *working_set_limit   = (void *)0x7fff0000;
 #endif
 
 static void *host_addr_space_limit;  /* top of the host virtual address space */
+
+static SIZE_T vmem_max_size = 0;  /* WINEVMEMMAXSIZE: cap on a single VA allocation, in bytes (0 = unlimited) */
 
 static struct file_view *arm64ec_view;
 static const ptrdiff_t max_try_map_step = 0x40000000;
@@ -413,6 +425,7 @@ void *anon_mmap_alloc( size_t size, int prot )
 #ifdef USE_UFFD_WRITEWATCH
 static void kernel_writewatch_init(void)
 {
+#ifndef __ANDROID__
     struct uffdio_api uffdio_api;
 
     uffd_fd = syscall( __NR_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY );
@@ -434,6 +447,10 @@ static void kernel_writewatch_init(void)
     }
     use_kernel_writewatch = 1;
     TRACE( "Using kernel write watches.\n" );
+#else
+    TRACE( "Kernel writewatches are not supported on Android\n" );
+    use_kernel_writewatch = 0;
+#endif
 }
 
 static void kernel_writewatch_reset( void *start, SIZE_T len )
@@ -919,33 +936,25 @@ static void add_builtin_module( void *module, void *handle )
 
 
 /***********************************************************************
- *           get_builtin_module
- */
-static struct builtin_module *get_builtin_module( void *module )
-{
-    struct builtin_module *builtin;
-
-    LIST_FOR_EACH_ENTRY( builtin, &builtin_modules, struct builtin_module, entry )
-        if (builtin->module == module) return builtin;
-
-    return NULL;
-}
-
-
-/***********************************************************************
  *           release_builtin_module
  */
 static void release_builtin_module( void *module )
 {
-    struct builtin_module *builtin = get_builtin_module( module );
+    struct builtin_module *builtin;
 
-    if (!builtin) return;
-    if (--builtin->refcount) return;
-    list_remove( &builtin->entry );
-    if (builtin->handle) dlclose( builtin->handle );
-    if (builtin->unix_handle) dlclose( builtin->unix_handle );
-    free( builtin->unix_path );
-    free( builtin );
+    LIST_FOR_EACH_ENTRY( builtin, &builtin_modules, struct builtin_module, entry )
+    {
+        if (builtin->module != module) continue;
+        if (!--builtin->refcount)
+        {
+            list_remove( &builtin->entry );
+            if (builtin->handle) dlclose( builtin->handle );
+            if (builtin->unix_handle) dlclose( builtin->unix_handle );
+            free( builtin->unix_path );
+            free( builtin );
+        }
+        break;
+    }
 }
 
 
@@ -959,10 +968,12 @@ void *get_builtin_so_handle( void *module )
     struct builtin_module *builtin;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    if ((builtin = get_builtin_module( module )))
+    LIST_FOR_EACH_ENTRY( builtin, &builtin_modules, struct builtin_module, entry )
     {
+        if (builtin->module != module) continue;
         ret = builtin->handle;
         if (ret) builtin->refcount++;
+        break;
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return ret;
@@ -1006,17 +1017,19 @@ static NTSTATUS get_unixlib_funcs( void *so_handle, BOOL wow, const void **funcs
 
 
 /***********************************************************************
- *           load_builtin_unixlib
+ *           get_builtin_unix_funcs
  */
-static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs )
+static NTSTATUS get_builtin_unix_funcs( void *module, BOOL wow, const void **funcs )
 {
+    const char *ptr_name = wow ? "__wine_unix_call_wow64_funcs" : "__wine_unix_call_funcs";
     sigset_t sigset;
     NTSTATUS status = STATUS_DLL_NOT_FOUND;
     struct builtin_module *builtin;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    if ((builtin = get_builtin_module( module )))
+    LIST_FOR_EACH_ENTRY( builtin, &builtin_modules, struct builtin_module, entry )
     {
+        if (builtin->module != module) continue;
         if (builtin->unix_path && !builtin->unix_handle)
         {
             load_steam_overlay(builtin->unix_path);
@@ -1024,7 +1037,12 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
             if (!builtin->unix_handle)
                 WARN_(module)( "failed to load %s: %s\n", debugstr_a(builtin->unix_path), dlerror() );
         }
-        if (builtin->unix_handle) status = get_unixlib_funcs( builtin->unix_handle, wow, funcs );
+        if (builtin->unix_handle)
+        {
+            *funcs = dlsym( builtin->unix_handle, ptr_name );
+            status = *funcs ? STATUS_SUCCESS : STATUS_ENTRYPOINT_NOT_FOUND;
+        }
+        break;
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
@@ -1032,17 +1050,18 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
 
 
 /***********************************************************************
- *           set_builtin_unixlib_name
+ *           load_builtin_unixlib
  */
-NTSTATUS set_builtin_unixlib_name( void *module, const char *name )
+NTSTATUS load_builtin_unixlib( void *module, const char *name )
 {
     sigset_t sigset;
     NTSTATUS status = STATUS_SUCCESS;
     struct builtin_module *builtin;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    if ((builtin = get_builtin_module( module )))
+    LIST_FOR_EACH_ENTRY( builtin, &builtin_modules, struct builtin_module, entry )
     {
+        if (builtin->module != module) continue;
         if (!builtin->unix_path) builtin->unix_path = strdup( name );
         else status = STATUS_IMAGE_ALREADY_LOADED;
         if (!builtin->unix_handle)
@@ -1050,6 +1069,7 @@ NTSTATUS set_builtin_unixlib_name( void *module, const char *name )
             load_steam_overlay(builtin->unix_path);
             builtin->unix_handle = dlopen( builtin->unix_path, RTLD_NOW );
         }
+        break;
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
@@ -2588,7 +2608,8 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
  * virtual_mutex must be held by caller.
  */
 static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start, size_t size,
-                                    off_t offset, unsigned int vprot, BOOL removable )
+                                    off_t offset, unsigned int vprot, BOOL removable,
+                                    BOOL force_anon )
 {
     char *map_addr, *host_addr;
     size_t map_size, host_size;
@@ -2611,6 +2632,16 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
         prot &= ~PROT_WRITE;
 #endif
     }
+
+    /* On strict-W^X kernels (e.g. Android arm64) and noexec filesystems (e.g.
+     * an FAT/exFAT SD card), a file-backed MAP_PRIVATE mapping that was ever
+     * writable cannot later be flipped to PROT_EXEC, which breaks Wine's PE
+     * loader after relocations. When the caller passes force_anon=TRUE for a
+     * private mapping, mark it removable so we skip the file mmap below and
+     * pread the contents into the existing anonymous view instead. Anonymous
+     * mappings have no W^X restriction. Shared mappings still need a real file
+     * mmap and must always pass force_anon=FALSE. */
+    if (force_anon && (flags & MAP_PRIVATE)) removable = TRUE;
 
     map_size = ROUND_SIZE( start, size, page_mask );
     map_addr = ROUND_ADDR( (char *)view->base + start, page_mask );
@@ -2968,9 +2999,14 @@ static NTSTATUS allocate_dos_memory( struct file_view **view, unsigned int vprot
  *
  * Map the header of a PE file into memory.
  */
-static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd, BOOL *removable )
+static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd, BOOL *removable,
+                              BOOL force_anon )
 {
     if (!size) return STATUS_INVALID_IMAGE_FORMAT;
+
+    /* Force the pread fallback path when the caller wants the entire PE image
+     * to come up as anonymous (W^X-safe) memory. */
+    if (force_anon) *removable = TRUE;
 
     map_size &= ~host_page_mask;
 
@@ -3034,24 +3070,18 @@ static void *get_host_addr_space_limit(void)
 #ifdef __aarch64__
 
 /***********************************************************************
- *           is_emulated_code
- */
-BOOL is_emulated_code( ULONG_PTR ptr )
-{
-    const UINT64 *map = (const UINT64 *)peb->EcCodeBitMap;
-    ULONG_PTR page = ptr / page_size;
-    if (!is_arm64ec() || ptr >= (ULONG_PTR)user_space_limit) return FALSE;
-    return !((map[page / 64] >> (page & 63)) & 1);
-}
-
-
-/***********************************************************************
  *           alloc_arm64ec_map
  */
 static void alloc_arm64ec_map(void)
 {
     unsigned int status;
-    SIZE_T size = ((ULONG_PTR)address_space_limit + page_size) >> (page_shift + 3);  /* one bit per page */
+    /* RtlIsEcCode indexes the map for any address below 2^47. On a 39-bit host (Android)
+     * address_space_limit ends at 2^39 and a map sized from it covers only that, so a stray
+     * pointer above it (an exception unwound through JIT frames) faulted in RtlIsEcCode, and that
+     * fault's own unwind faulted again until the thread ran out of stack. Unread pages of the map
+     * cost no memory. */
+    ULONG_PTR limit = max( (ULONG_PTR)address_space_limit, (ULONG_PTR)1 << 47 );
+    SIZE_T size = (limit + page_size) >> (page_shift + 3);  /* one bit per page */
 
     size = ROUND_SIZE( 0, size, host_page_mask );
     status = map_view( &arm64ec_view, NULL, size, MEM_TOP_DOWN, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
@@ -3089,6 +3119,75 @@ static void update_arm64ec_ranges( struct file_view *view, IMAGE_NT_HEADERS *nt,
     {
         if ((map[i].StartOffset & 0x3) != 1 /* arm64ec */) continue;
         set_arm64ec_range( base + (map[i].StartOffset & ~3), map[i].Length );
+    }
+}
+
+
+/***********************************************************************
+ *           copy_arm64ec_hybrid_pointers
+ *
+ * A program that maps a loaded hybrid DLL a second time (Arxan does this for
+ * gdi32) calls into the copy, but only the loader fills in the dispatch
+ * pointers. Take them from the loaded instance at the mapping's address.
+ */
+static void copy_arm64ec_hybrid_pointers( struct file_view *view, IMAGE_NT_HEADERS *nt,
+                                          const IMAGE_DATA_DIRECTORY *dir, client_ptr_t loaded_addr )
+{
+    static const size_t fields[] =
+    {
+        offsetof( IMAGE_ARM64EC_METADATA, __os_arm64x_dispatch_call_no_redirect ),
+        offsetof( IMAGE_ARM64EC_METADATA, __os_arm64x_dispatch_ret ),
+        offsetof( IMAGE_ARM64EC_METADATA, __os_arm64x_dispatch_call ),
+        offsetof( IMAGE_ARM64EC_METADATA, __os_arm64x_dispatch_icall ),
+        offsetof( IMAGE_ARM64EC_METADATA, __os_arm64x_dispatch_icall_cfg ),
+        offsetof( IMAGE_ARM64EC_METADATA, GetX64InformationFunctionPointer ),
+        offsetof( IMAGE_ARM64EC_METADATA, SetX64InformationFunctionPointer ),
+        offsetof( IMAGE_ARM64EC_METADATA, __os_arm64x_dispatch_fptr ),
+        offsetof( IMAGE_ARM64EC_METADATA, __os_arm64x_helper3 ),
+        offsetof( IMAGE_ARM64EC_METADATA, __os_arm64x_helper4 ),
+        offsetof( IMAGE_ARM64EC_METADATA, __os_arm64x_helper5 ),
+        offsetof( IMAGE_ARM64EC_METADATA, __os_arm64x_helper6 ),
+        offsetof( IMAGE_ARM64EC_METADATA, __os_arm64x_helper7 ),
+        offsetof( IMAGE_ARM64EC_METADATA, __os_arm64x_helper8 ),
+    };
+    char *base = view->base, *loaded = wine_server_get_ptr( loaded_addr );
+    const IMAGE_LOAD_CONFIG_DIRECTORY *cfg = (void *)(base + dir->VirtualAddress);
+    const IMAGE_DOS_HEADER *loaded_dos;
+    const IMAGE_NT_HEADERS *loaded_nt;
+    const char *metadata;
+    struct file_view *loaded_view;
+    ULONG i, rva, size = min( dir->Size, cfg->Size );
+
+    if (!loaded || loaded == base || (ULONG_PTR)loaded != loaded_addr) return;
+    if (size <= offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer )) return;
+    if (!cfg->CHPEMetadataPointer) return;
+    if (cfg->CHPEMetadataPointer < nt->OptionalHeader.ImageBase ||
+        cfg->CHPEMetadataPointer - nt->OptionalHeader.ImageBase > view->size - sizeof(IMAGE_ARM64EC_METADATA))
+        return;
+    if (!(loaded_view = find_view( loaded, 0 )) || loaded_view->base != loaded) return;
+    if (!(loaded_view->protect & SEC_IMAGE) || loaded_view->size != view->size) return;
+    if ((get_page_vprot( loaded ) & (VPROT_COMMITTED | VPROT_READ)) != (VPROT_COMMITTED | VPROT_READ)) return;
+    loaded_dos = (const IMAGE_DOS_HEADER *)loaded;
+    if (loaded_dos->e_magic != IMAGE_DOS_SIGNATURE ||
+        loaded_dos->e_lfanew + sizeof(*loaded_nt) > page_mask + 1) return;
+    loaded_nt = (const IMAGE_NT_HEADERS *)(loaded + loaded_dos->e_lfanew);
+    if (loaded_nt->Signature != IMAGE_NT_SIGNATURE ||
+        loaded_nt->FileHeader.Machine != nt->FileHeader.Machine ||
+        loaded_nt->FileHeader.TimeDateStamp != nt->FileHeader.TimeDateStamp ||
+        loaded_nt->OptionalHeader.SizeOfImage != nt->OptionalHeader.SizeOfImage) return;
+
+    metadata = base + (cfg->CHPEMetadataPointer - nt->OptionalHeader.ImageBase);
+    for (i = 0; i < ARRAY_SIZE(fields); i++)
+    {
+        void **dst, *const *src;
+
+        rva = *(const ULONG *)(metadata + fields[i]);
+        if (!rva || rva > view->size - sizeof(void *) || (rva & (sizeof(void *) - 1))) continue;
+        if ((get_page_vprot( loaded + rva ) & (VPROT_COMMITTED | VPROT_READ)) != (VPROT_COMMITTED | VPROT_READ))
+            continue;
+        dst = (void **)(base + rva);
+        src = (void *const *)(loaded + rva);
+        if (!*dst && *src) *dst = *src;
     }
 }
 
@@ -3282,7 +3381,7 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
  */
 static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
                                      struct pe_image_info *image_info, USHORT machine,
-                                     int shared_fd, BOOL removable )
+                                     int shared_fd, BOOL removable, BOOL force_anon )
 {
     IMAGE_DOS_HEADER *dos;
     IMAGE_NT_HEADERS *nt;
@@ -3305,7 +3404,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     fstat( fd, &st );
     header_size = min( image_info->header_size, st.st_size );
     header_map_size = min( image_info->header_map_size, ROUND_SIZE( 0, st.st_size, host_page_mask ));
-    if ((status = map_pe_header( view->base, header_size, header_map_size, fd, &removable )))
+    if ((status = map_pe_header( view->base, header_size, header_map_size, fd, &removable, force_anon )))
         return status;
 
     status = STATUS_INVALID_IMAGE_FORMAT;  /* generic error */
@@ -3335,7 +3434,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 
         total_size = min( total_size, ROUND_SIZE( 0, st.st_size, page_mask ));
         if (map_file_into_view( view, fd, 0, total_size, 0, VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
-                                removable ) != STATUS_SUCCESS) goto done;
+                                removable, force_anon ) != STATUS_SUCCESS) goto done;
 
         /* check that all sections are loaded at the right offset */
         if (nt->OptionalHeader.FileAlignment != nt->OptionalHeader.SectionAlignment) goto done;
@@ -3388,7 +3487,8 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                             sec[i].PointerToRawData, (int)pos, file_size, map_size,
                             sec[i].Characteristics );
             if (map_file_into_view( view, shared_fd, sec[i].VirtualAddress, map_size, pos,
-                                    VPROT_COMMITTED | VPROT_READ | VPROT_WRITE, FALSE ) != STATUS_SUCCESS)
+                                    VPROT_COMMITTED | VPROT_READ | VPROT_WRITE, FALSE,
+                                    FALSE /* MAP_SHARED, never anon */ ) != STATUS_SUCCESS)
             {
                 ERR_(module)( "Could not map %s shared section %.8s\n", debugstr_us(nt_name), sec[i].Name );
                 goto done;
@@ -3404,7 +3504,8 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                 if (end > base)
                     map_file_into_view( view, shared_fd, base, end - base,
                                         pos + (base - sec[i].VirtualAddress),
-                                        VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY, FALSE );
+                                        VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY, FALSE,
+                                        force_anon );
             }
             pos += map_size;
             continue;
@@ -3426,7 +3527,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
             end < file_start ||
             map_file_into_view( view, fd, sec[i].VirtualAddress, file_size, file_start,
                                 VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
-                                removable ) != STATUS_SUCCESS)
+                                removable, force_anon ) != STATUS_SUCCESS)
         {
             ERR_(module)( "Could not map %s section %.8s, file probably truncated\n",
                           debugstr_us(nt_name), sec[i].Name );
@@ -3456,7 +3557,10 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
             image_info->machine = nt->FileHeader.Machine;
         }
         if (image_info->machine == IMAGE_FILE_MACHINE_AMD64)
+        {
             update_arm64ec_ranges( view, nt, dir, &image_info->entry_point );
+            copy_arm64ec_hybrid_pointers( view, nt, dir, image_info->map_addr );
+        }
     }
 #endif
     if (machine && machine != nt->FileHeader.Machine)
@@ -3651,6 +3755,8 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
     unsigned int status;
     sigset_t sigset;
 
+    sleep0_note_image( nt_name );
+
     if (offset >= size)
         return STATUS_INVALID_PARAMETER;
 
@@ -3681,7 +3787,11 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
     status = map_image_view( &view, image_info, size, limit_low, limit_high, alloc_type );
     if (status) goto done;
 
-    status = map_image_into_view( view, nt_name, unix_fd, image_info, machine, shared_fd, needs_close );
+    /* Force PE images to come up as anonymous memory so later mprotect() calls
+     * that flip text sections to PROT_EXEC succeed on strict-W^X kernels
+     * (e.g. Android arm64) and noexec filesystems (e.g. an SD card). */
+    status = map_image_into_view( view, nt_name, unix_fd, image_info, machine, shared_fd,
+                                  needs_close, TRUE );
     if (status == STATUS_SUCCESS)
     {
         if (offset)
@@ -3826,7 +3936,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     if (res) goto done;
 
     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
-    res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
+    res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close, FALSE );
     if (res == STATUS_SUCCESS)
     {
         /* file mappings must always be accessible */
@@ -3905,6 +4015,7 @@ void virtual_init(void)
     const struct preload_info **preload_info = dlsym( RTLD_DEFAULT, "wine_main_preload_info" );
     struct r_debug **r_debug = dlsym( RTLD_DEFAULT, "wine_r_debug" );
     const char *preload;
+    const char *vmem_max_size_env;
     size_t size;
     int i;
     pthread_mutexattr_t attr;
@@ -3949,6 +4060,12 @@ void virtual_init(void)
                 address_space_start = min( address_space_start, preload_reserve_start );
         }
         unsetenv( "WINEPRELOADRESERVE" );
+    }
+
+    if ((vmem_max_size_env = getenv( "WINEVMEMMAXSIZE" )))
+    {
+        vmem_max_size = (SIZE_T)strtol( vmem_max_size_env, NULL, 10 ) << 20;
+        TRACE( "virtual memory max size: %ld\n", (long)vmem_max_size );
     }
 
     /* try to find space in a reserved area for the views and pages protection table */
@@ -4029,6 +4146,91 @@ void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 )
     info->NumberOfProcessors      = peb->NumberOfProcessors;
     if (wow64) info->HighestUserAddress = (char *)get_wow_user_space_limit() - 1;
     else info->HighestUserAddress = (char *)user_space_limit - 1;
+}
+
+#ifdef __ANDROID__
+/* Android kernels give 64-bit processes a 39-bit (512 GB) user address space. V8 in
+ * Chromium-based programs with the V8 sandbox (Chrome / CEF 128 and newer, e.g. the EA app
+ * 13.836 renderers) checks that the address space reported by GetSystemInfo is larger than
+ * its 1 TB sandbox and deliberately crashes otherwise (CHECK_LT(kSandboxSize,
+ * address_space_limit), int3). Past that check V8 falls back to a partially reserved sandbox
+ * that fits in 512 GB. So report a 41-bit limit to Chromium child processes ("--type=" on the
+ * command line: renderer, utility, gpu). Only the reported value changes: Wine still allocates
+ * within the real limit, and address requirements up to the reported limit are clamped (see
+ * get_extended_params). WINE_LARGE_ADDRESS_REPORT=1 reports it to every 64-bit process, =0 to
+ * none. */
+#define ANDROID_REPORTED_SPACE_LIMIT ((ULONG_PTR)1 << 41)
+
+static BOOL unicode_has_ascii( const UNICODE_STRING *str, const char *needle )
+{
+    size_t n = strlen( needle ), len, i, j;
+
+    if (!str || !str->Buffer) return FALSE;
+    len = str->Length / sizeof(WCHAR);
+    for (i = 0; i + n <= len; i++)
+    {
+        for (j = 0; j < n; j++) if (str->Buffer[i + j] != (WCHAR)(unsigned char)needle[j]) break;
+        if (j == n) return TRUE;
+    }
+    return FALSE;
+}
+
+/* Electron apps (Vortex, ...) run V8 - with its sandbox - in the main process too, which has no
+ * "--type=" switch; they ship their code as resources\app.asar next to the exe. */
+static BOOL main_exe_is_electron(void)
+{
+    static const WCHAR prefixW[] = {'\\','?','?','\\'};
+    static const WCHAR asarW[] = {'\\','r','e','s','o','u','r','c','e','s','\\','a','p','p','.','a','s','a','r'};
+    const UNICODE_STRING *image = &peb->ProcessParameters->ImagePathName;
+    FILE_BASIC_INFORMATION info;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    WCHAR buffer[MAX_PATH + 32];
+    unsigned int len = image->Length / sizeof(WCHAR), start = 0, dir;
+
+    if (!image->Buffer || !len) return FALSE;
+    /* "\\?\C:\..." or "\??\C:\...": drop the prefix, the NT one is added below */
+    if (len > 4 && image->Buffer[0] == '\\' && (image->Buffer[1] == '\\' || image->Buffer[1] == '?')
+            && image->Buffer[2] == '?' && image->Buffer[3] == '\\') start = 4;
+    for (dir = len; dir > start && image->Buffer[dir - 1] != '\\'; dir--) ;
+    if (dir <= start + 1 || ARRAY_SIZE(prefixW) + dir - 1 - start + ARRAY_SIZE(asarW) >= ARRAY_SIZE(buffer)) return FALSE;
+    memcpy( buffer, prefixW, sizeof(prefixW) );
+    memcpy( buffer + ARRAY_SIZE(prefixW), image->Buffer + start, (dir - 1 - start) * sizeof(WCHAR) );
+    memcpy( buffer + ARRAY_SIZE(prefixW) + dir - 1 - start, asarW, sizeof(asarW) );
+    name.Buffer = buffer;
+    name.Length = name.MaximumLength = (ARRAY_SIZE(prefixW) + dir - 1 - start + ARRAY_SIZE(asarW)) * sizeof(WCHAR);
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, 0, NULL );
+    return !NtQueryAttributesFile( &attr, &info );
+}
+
+static BOOL android_large_address_report(void)
+{
+    static int enabled = -1;
+    const char *env;
+
+    if (enabled != -1) return enabled;
+    if (!is_win64 || (ULONG_PTR)user_space_limit >= ANDROID_REPORTED_SPACE_LIMIT) return (enabled = FALSE);
+    if ((env = getenv( "WINE_LARGE_ADDRESS_REPORT" )) && *env) enabled = !!atoi( env );
+    else if (!peb || !peb->ProcessParameters) return FALSE;  /* too early to tell, decide later */
+    else enabled = unicode_has_ascii( &peb->ProcessParameters->CommandLine, "--type=" ) || main_exe_is_electron();
+    if (enabled) FIXME( "HACK: reporting a %#lx user address space (real limit %p) for the V8 sandbox.\n",
+                        (unsigned long)ANDROID_REPORTED_SPACE_LIMIT, user_space_limit );
+    return enabled;
+}
+#endif
+
+/***********************************************************************
+ *           virtual_get_reported_system_info
+ *
+ * SystemBasicInformation as reported to programs.
+ */
+void virtual_get_reported_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 )
+{
+    virtual_get_system_info( info, wow64 );
+#ifdef __ANDROID__
+    if (!wow64 && android_large_address_report())
+        info->HighestUserAddress = (void *)(ANDROID_REPORTED_SPACE_LIMIT - 0x10000 - 1);
+#endif
 }
 
 
@@ -4134,6 +4336,7 @@ NTSTATUS virtual_create_builtin_view( void *module, const UNICODE_STRING *nt_nam
     void *base = wine_server_get_ptr( info->base );
     int i;
 
+    sleep0_note_image( nt_name );
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     status = create_view( &view, base, size, SEC_IMAGE | SEC_FILE | VPROT_SYSTEM |
                           VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY | VPROT_EXEC );
@@ -4403,8 +4606,13 @@ void virtual_free_teb( TEB *teb )
 #ifdef __aarch64__
     if (teb->ChpeV2CpuAreaInfo)
     {
+        /* the cpu area sits past the read-only kernel stack guard region (init_thread_stack),
+         * so release the view from its base; free through a local so the write-back leaves no
+         * dangling pointer in the teb, which signal_arm64.c reads on live threads */
+        void *base = (char *)teb->ChpeV2CpuAreaInfo - kernel_stack_guard_size;
         size = 0;
-        NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
+        NtFreeVirtualMemory( GetCurrentProcess(), &base, &size, MEM_RELEASE );
+        teb->ChpeV2CpuAreaInfo = NULL;
     }
 #endif
     if (thread_data->kernel_stack)
@@ -4964,6 +5172,124 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
 
 
 /***********************************************************************
+ *           queue_emulated_code_write
+ *
+ * Tell the emulator that a system call wrote into a page it may have translated, the
+ * same way a write from another process is reported. The entry is applied the next
+ * time the emulator processes its cross-process work. When no entry is free, ask for
+ * a full flush instead, so the write is never lost.
+ */
+static void queue_emulated_code_write( void *addr, SIZE_T size )
+{
+    CHPEV2_PROCESS_INFO *info = peb->ChpeV2ProcessInfo;
+    CROSS_PROCESS_WORK_LIST *list;
+    CROSS_PROCESS_WORK_ENTRY *entry;
+    CROSS_PROCESS_WORK_HDR prev, new;
+
+    if (!info || !(list = (CROSS_PROCESS_WORK_LIST *)info->CrossProcessWorkList)) return;
+
+    do
+    {
+        prev.hdr = list->free_list.hdr;
+        if (!prev.first)
+        {
+            do
+            {
+                prev.hdr = list->work_list.hdr;
+                new.first = prev.first | CROSS_PROCESS_LIST_FLUSH;
+                new.counter = prev.counter + 1;
+            } while (InterlockedCompareExchange64( &list->work_list.hdr, new.hdr, prev.hdr ) != prev.hdr);
+            return;
+        }
+        entry = CROSS_PROCESS_LIST_ENTRY( &list->free_list, prev.first );
+        new.first = entry->next;
+        new.counter = prev.counter + 1;
+    } while (InterlockedCompareExchange64( &list->free_list.hdr, new.hdr, prev.hdr ) != prev.hdr);
+
+    entry->id = CrossProcessMemoryWrite;
+    entry->addr = (ULONG_PTR)addr;
+    entry->size = size;
+    do
+    {
+        prev.hdr = list->work_list.hdr;
+        entry->next = prev.first & ~CROSS_PROCESS_LIST_FLUSH;
+        new.first = ((char *)entry - (char *)&list->work_list) | (prev.first & CROSS_PROCESS_LIST_FLUSH);
+        new.counter = prev.counter + 1;
+    } while (InterlockedCompareExchange64( &list->work_list.hdr, new.hdr, prev.hdr ) != prev.hdr);
+}
+
+
+/***********************************************************************
+ *           virtual_handle_emulated_code_write
+ *
+ * An ARM64EC emulator write-protects RWX pages it has translated code from, so that
+ * it notices self-modifying code. On Windows a system call writing its output into
+ * such a page succeeds; here the unix side faults and the call would return
+ * STATUS_ACCESS_VIOLATION. Make the page writable again so the call completes, and
+ * report the write so the emulator drops its translations of the page.
+ */
+/* The page lies in a section the image itself declares writable (IMAGE_SCN_MEM_WRITE): on
+ * Windows a system call may write there, e.g. Denuvo's RWX ".sbss" in Need for Speed Heat,
+ * whose code an emulator write-protects once it has translated it. Read-only sections still
+ * fail as on Windows. The headers are read from the mapped image; a program that erased
+ * them gets the old behaviour. Called with virtual_mutex held. */
+static BOOL is_writable_image_section( const struct file_view *view, const char *page )
+{
+    const IMAGE_DOS_HEADER *dos = view->base;
+    const IMAGE_NT_HEADERS *nt;
+    const IMAGE_SECTION_HEADER *sec;
+    SIZE_T rva = page - (const char *)view->base;
+    BYTE hdr_vprot;
+    UINT i, count;
+
+    if (!(view->protect & SEC_IMAGE) || view->size < host_page_size) return FALSE;
+    hdr_vprot = get_host_page_vprot( view->base );
+    if (!(hdr_vprot & VPROT_COMMITTED) || !(hdr_vprot & VPROT_READ)) return FALSE;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+        dos->e_lfanew > host_page_size - sizeof(IMAGE_NT_HEADERS))
+        return FALSE;
+    nt = (const IMAGE_NT_HEADERS *)((const char *)dos + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return FALSE;
+    sec = IMAGE_FIRST_SECTION( nt );
+    count = nt->FileHeader.NumberOfSections;
+    if ((const char *)(sec + count) > (const char *)dos + host_page_size) return FALSE;
+    for (i = 0; i < count; i++, sec++)
+    {
+        SIZE_T size = max( sec->Misc.VirtualSize, sec->SizeOfRawData );
+        if (rva >= sec->VirtualAddress && rva < sec->VirtualAddress + size)
+            return !!(sec->Characteristics & IMAGE_SCN_MEM_WRITE);
+    }
+    return FALSE;
+}
+
+BOOL virtual_handle_emulated_code_write( void *addr )
+{
+    char *page = ROUND_ADDR( addr, host_page_mask );
+    struct file_view *view;
+    BOOL ret = FALSE;
+    BYTE vprot;
+
+    if (!is_arm64ec()) return FALSE;
+
+    mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+    if ((view = find_view( page, host_page_size )) &&
+        (is_view_valloc( view ) || is_writable_image_section( view, page )))
+    {
+        vprot = get_host_page_vprot( page );
+        if ((vprot & VPROT_COMMITTED) && (vprot & VPROT_EXEC) && (vprot & VPROT_READ) &&
+            !(vprot & (VPROT_WRITE | VPROT_WRITECOPY | VPROT_GUARD)))
+        {
+            set_page_vprot_bits( page, host_page_size, VPROT_WRITE, 0 );
+            ret = !mprotect_range( page, host_page_size, 0, 0 );
+        }
+    }
+    mutex_unlock( &virtual_mutex );
+    if (ret) queue_emulated_code_write( page, host_page_size );
+    return ret;
+}
+
+
+/***********************************************************************
  *           virtual_setup_exception
  */
 void *virtual_setup_exception( void *stack_ptr, size_t size, EXCEPTION_RECORD *rec )
@@ -5456,7 +5782,8 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
 
     /* Round parameters to a page boundary */
 
-    if (is_beyond_limit( 0, size, working_set_limit )) return STATUS_WORKING_SET_LIMIT_RANGE;
+    if (is_beyond_limit( 0, size, working_set_limit ) || (vmem_max_size > 0 && size > vmem_max_size))
+        return STATUS_WORKING_SET_LIMIT_RANGE;
 
     if (*ret)
     {
@@ -5480,6 +5807,17 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     {
         base = NULL;
         size = ROUND_SIZE( 0, size, page_mask );
+    }
+
+    /* A fixed address that Windows would accept but the host cannot map (39-bit kernels) would
+     * have succeeded on Windows, so hand out a block elsewhere rather than fail the request. */
+    if (base && !is_dos_memory && (type & MEM_RESERVE) && !(type & MEM_REPLACE_PLACEHOLDER) &&
+        is_beyond_limit( base, size, host_addr_space_limit ))
+    {
+        WARN( "relocating fixed allocation %p-%p beyond host limit %p\n",
+              base, (char *)base + size, host_addr_space_limit );
+        base = NULL;
+        size = ROUND_SIZE( 0, *size_ptr, page_mask );
     }
 
     /* Compute the alloc type flags */
@@ -5672,6 +6010,12 @@ static NTSTATUS get_extended_params( const MEM_EXTENDED_PARAMETER *parameters, U
             if (r->HighestEndingAddress)
             {
                 *limit_high = (ULONG_PTR)r->HighestEndingAddress;
+#ifdef __ANDROID__
+                /* a limit taken from the reported address space, see android_large_address_report */
+                if (*limit_high > limit && *limit_high < ANDROID_REPORTED_SPACE_LIMIT &&
+                    !is_wow64() && android_large_address_report())
+                    *limit_high = limit - 1;
+#endif
                 if (*limit_high > limit ||
                     *limit_high <= *limit_low ||
                     ((*limit_high + 1) & (page_mask - 1)))
@@ -6610,15 +6954,15 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
         case MemoryImageInformation:
             return get_memory_image_info( process, addr, buffer, len, res_len );
 
-        case MemoryWineLoadUnixLib:
-        case MemoryWineLoadUnixLibWow64:
+        case MemoryWineUnixFuncs:
+        case MemoryWineUnixWow64Funcs:
             if (len != sizeof(unixlib_handle_t)) return STATUS_INFO_LENGTH_MISMATCH;
             if (process == GetCurrentProcess())
             {
                 void *module = (void *)addr;
                 const void *funcs = NULL;
 
-                status = load_builtin_unixlib( module, info_class == MemoryWineLoadUnixLibWow64, &funcs );
+                status = get_builtin_unix_funcs( module, info_class == MemoryWineUnixWow64Funcs, &funcs );
                 if (!status) *(unixlib_handle_t *)buffer = (UINT_PTR)funcs;
                 return status;
             }
@@ -6929,14 +7273,18 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
     }
     if (view->protect & VPROT_SYSTEM)
     {
-        struct builtin_module *builtin = get_builtin_module( view->base );
+        struct builtin_module *builtin;
 
-        if (builtin && builtin->refcount > 1)
+        LIST_FOR_EACH_ENTRY( builtin, &builtin_modules, struct builtin_module, entry )
         {
-            TRACE( "not freeing in-use builtin %p\n", view->base );
-            builtin->refcount--;
-            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
-            return STATUS_SUCCESS;
+            if (builtin->module != view->base) continue;
+            if (builtin->refcount > 1)
+            {
+                TRACE( "not freeing in-use builtin %p\n", view->base );
+                builtin->refcount--;
+                server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+                return STATUS_SUCCESS;
+            }
         }
     }
 

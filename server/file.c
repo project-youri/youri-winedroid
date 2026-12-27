@@ -37,6 +37,9 @@
 #include <utime.h>
 #endif
 #include <poll.h>
+#ifdef __linux__
+#include <sys/vfs.h>
+#endif
 #ifdef HAVE_ATTR_XATTR_H
 #undef XATTR_ADDITIONAL_OPTIONS
 #include <attr/xattr.h>
@@ -425,6 +428,7 @@ struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, con
         (!(mode & S_IXUSR) && (mode & (S_IXGRP|S_IXOTH))))
         dacl_size += sizeof(*ace) + sid_len( user );
     if (mode & S_IRWXO) dacl_size += sizeof(*ace) + sid_len( &world_sid );
+    if (S_ISDIR(mode) && (mode & S_IRUSR)) dacl_size += sizeof(*ace) + sid_len( &builtin_users_sid );
 
     sd = mem_alloc( sizeof(*sd) + sid_len( user ) + sid_len( group ) + dacl_size );
     if (!sd) return sd;
@@ -450,6 +454,7 @@ struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, con
         (!(mode & S_IXUSR) && (mode & (S_IXGRP|S_IXOTH))))
         dacl->count++;
     if (mode & S_IRWXO) dacl->count++;
+    if (S_ISDIR(mode) && (mode & S_IRUSR)) dacl->count++;
 
     flags = (mode & S_IFDIR) ? OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE : 0;
 
@@ -482,6 +487,12 @@ struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, con
         ace = set_ace( ace_next( ace ), &world_sid, ACCESS_ALLOWED_ACE_TYPE, flags, 0 );
         if (mode & S_IROTH) ace->mask |= FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
         if (mode & S_IWOTH) ace->mask |= FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD;
+    }
+    if (S_ISDIR(mode) && (mode & S_IRUSR))
+    {
+        /* Windows grants Users read access to system directories; Steam's DRM helper looks for one */
+        ace = set_ace( ace_next( ace ), &builtin_users_sid, ACCESS_ALLOWED_ACE_TYPE, flags,
+                       FILE_GENERIC_READ | FILE_GENERIC_EXECUTE );
     }
 
     return sd;
@@ -530,6 +541,18 @@ static struct security_descriptor *get_xattr_sd( int fd )
     return sd;
 }
 
+static uid_t file_sd_owner( int unix_fd, const struct stat *st )
+{
+#ifdef __linux__
+    struct statfs fs;
+
+    if (st->st_uid != getuid() && !fstatfs( unix_fd, &fs ) &&
+        (fs.f_type == 0x65735546 || fs.f_type == 0x5dca2df5))
+        return getuid();
+#endif
+    return st->st_uid;
+}
+
 struct security_descriptor *get_file_sd( struct object *obj, struct fd *fd, mode_t *mode,
                                          uid_t *uid )
 {
@@ -547,7 +570,7 @@ struct security_descriptor *get_file_sd( struct object *obj, struct fd *fd, mode
 
     sd = get_xattr_sd( unix_fd );
     if (!sd) sd = mode_to_sd( st.st_mode,
-                              security_unix_uid_to_sid( st.st_uid ),
+                              security_unix_uid_to_sid( file_sd_owner( unix_fd, &st ) ),
                               token_get_primary_group( current->process->token ));
     if (!sd) return obj->sd;
 

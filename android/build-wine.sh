@@ -29,7 +29,17 @@ if command -v ccache >/dev/null 2>&1; then
   done
   export PATH="$CCBIN:$PATH"; echo "ccache enabled: $(ls "$CCBIN" | wc -l) compilers wrapped"
 fi
-mkdir -p "$OUT" && cd "$OUT"
+# libntsync_android.a: userspace ntsync (only used when WINENTSYNC=1 is set), linked into ntdll.so and wineserver.
+# NTSYNC = checkout of GameNative/ntsync-android (Rust).
+: "${NTSYNC:?}"
+( cd "$NTSYNC" && rustup target add "$TRIPLE" && \
+  env "CARGO_TARGET_$(echo "$TRIPLE" | tr 'a-z-' 'A-Z_')_LINKER=$NDK/${TRIPLE}${API}-clang" AR="$NDK/llvm-ar" \
+      cargo build --release --locked --target "$TRIPLE" )
+mkdir -p "$OUT/deps"
+cp "$NTSYNC/target/$TRIPLE/release/libntsync_android.a" "$OUT/deps/"
+cp "$NTSYNC/LICENSE" "$OUT/deps/ntsync-android.LICENSE" 2>/dev/null || cp "$SRC/android/ntsync_android/LICENSE" "$OUT/deps/ntsync-android.LICENSE"
+export LDFLAGS="-L$OUT/deps $LDFLAGS"
+cd "$OUT"
 # FREETYPE = prefix with include/freetype2 and lib/libfreetype.so built for this ABI (see android/freetype.sh);
 # Wine dlopens libfreetype.so at run time, so ship it next to the other libs.
 if [ -n "$FREETYPE" ]; then

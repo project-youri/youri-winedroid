@@ -23,7 +23,8 @@
 #endif
 
 #include "config.h"
-
+#include <ifaddrs.h>
+#include "nsi_common.h"
 #include <stdarg.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -104,7 +105,8 @@ struct if_entry
 
 static struct list if_list = LIST_INIT( if_list );
 static pthread_mutex_t if_list_lock = PTHREAD_MUTEX_INITIALIZER;
-
+static int do_not_update = -1;
+int wine_new_ndis = -1;
 static BOOL have_ethernet_iface;
 
 static struct if_entry *find_entry_from_index( UINT index )
@@ -292,6 +294,34 @@ static int fake_ethernet_adapter(void)
     return cached;
 }
 
+#ifdef __ANDROID__
+/* Android hands apps a random (locally administered) MAC per Wi-Fi network, and a new dummy0 MAC
+ * every boot. Software that ties a licence to the machine (EA's OOA activation) then sees a new
+ * machine whenever the network changes. Report a fixed locally administered MAC per interface name
+ * and Wine prefix instead; real (globally unique) MACs are left alone. WINE_STABLE_MAC=0 turns it off. */
+static void stabilize_phys_addr( const char *name, IF_PHYSICAL_ADDRESS *phys_addr )
+{
+    static int enabled = -1;
+    const unsigned char *p;
+    const char *seed;
+    UINT64 h = 0xcbf29ce484222325ull;
+    int i;
+
+    if (enabled == -1)
+    {
+        const char *e = getenv( "WINE_STABLE_MAC" );
+        enabled = !e || atoi( e );
+    }
+    if (!enabled || phys_addr->Length != 6 || !(phys_addr->Address[0] & 0x02)) return;
+    if (!(seed = getenv( "WINEPREFIX" ))) seed = "";
+    for (p = (const unsigned char *)seed; *p; p++) h = (h ^ *p) * 0x100000001b3ull;
+    h = (h ^ '/') * 0x100000001b3ull;
+    for (p = (const unsigned char *)name; *p; p++) h = (h ^ *p) * 0x100000001b3ull;
+    for (i = 0; i < 6; i++) phys_addr->Address[i] = (h >> (8 * i)) & 0xff;
+    phys_addr->Address[0] = (phys_addr->Address[0] & 0xfc) | 0x02;
+}
+#endif
+
 static struct if_entry *add_entry( UINT index, const char *name )
 {
     struct if_entry *entry;
@@ -309,8 +339,21 @@ static struct if_entry *add_entry( UINT index, const char *name )
         free( entry );
         return NULL;
     }
+#ifndef __ANDROID__
+    if_get_physical( name, &entry->if_type, &entry->if_phys_addr );
+#else
+    if (strstr(name, "wlan") || strstr(name, "en") || strstr(name, "eth") || strstr(name, "dummy"))
+        entry->if_type = MIB_IF_TYPE_ETHERNET;
+    else if (strstr(name, "lo"))
+        entry->if_type = MIB_IF_TYPE_LOOPBACK;
+    else if (strstr(name, "rmnet"))
+        entry->if_type = MIB_IF_TYPE_PPP;
+#endif
 
     if_get_physical( name, &entry->if_type, &entry->if_phys_addr );
+#ifdef __ANDROID__
+    stabilize_phys_addr( name, &entry->if_phys_addr );
+#endif
 
     entry->if_luid.Info.Reserved = 0;
     entry->if_luid.Info.NetLuidIndex = index;
@@ -330,9 +373,35 @@ static struct if_entry *add_entry( UINT index, const char *name )
 
 static unsigned int update_if_table( void )
 {
-    struct if_nameindex *indices = if_nameindex(), *entry;
+    struct if_nameindex *indices, *entry;
     unsigned int append_count = 0;
     struct if_entry *if_entry;
+    if (do_not_update == -1)
+        do_not_update = getenv("WINE_DO_NOT_UPDATE_IF_TABLE") && atoi(getenv("WINE_DO_NOT_UPDATE_IF_TABLE"));
+
+    if (wine_new_ndis == -1)
+        wine_new_ndis = getenv("WINE_NEW_NDIS") && atoi(getenv("WINE_NEW_NDIS"));
+
+    if (do_not_update)
+           return 0;
+
+    if (wine_new_ndis) {
+        struct ifaddrs *ifap;
+        int res;
+
+           TRACE( "Using alternative ndis implementation, output will be limited\n" );
+
+        if ((res = getifaddrs( &ifap )) == -1)
+            return 0;
+        while (ifap->ifa_next != NULL) {
+            int index = if_nametoindex( ifap->ifa_name );
+            if (index && !find_entry_from_index( index ) && add_entry( index, ifap->ifa_name ))
+                ++append_count;
+            ifap = ifap->ifa_next;
+        }
+        return append_count;
+    }
+    indices = if_nameindex();
 
     for (entry = indices; entry->if_index; entry++)
     {
@@ -532,7 +601,10 @@ static NTSTATUS ifinfo_enumerate_all( void *key_data, UINT key_size, void *rw_da
     pthread_mutex_lock( &if_list_lock );
 
     update_if_table();
-
+    if (do_not_update) {
+        pthread_mutex_unlock( &if_list_lock );
+        return STATUS_UNSUCCESSFUL;
+    }
     LIST_FOR_EACH_ENTRY( entry, &if_list, struct if_entry, entry )
     {
         if (num < *count)

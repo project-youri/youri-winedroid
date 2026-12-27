@@ -61,7 +61,15 @@
 #include "user.h"
 #include "security.h"
 
+#include "esync.h"
+#include <sys/eventfd.h>
 #include "fsync.h"
+
+#ifdef __ANDROID__
+#include "../android/ntsync_android/ntsync_wine_glue.h"
+#endif
+/* inproc_sync.c: 1 only when WINENTSYNC=1 selected userspace ntsync */
+extern int ntsync_userspace_active(void);
 
 /* thread queues */
 
@@ -1676,7 +1684,6 @@ static void copy_context( struct context_data *to, const struct context_data *fr
     if (flags & SERVER_CTX_EXTENDED_REGISTERS) to->ext = from->ext;
     if (flags & SERVER_CTX_YMM_REGISTERS) to->ymm = from->ymm;
     if (flags & SERVER_CTX_EXEC_SPACE) to->exec_space = from->exec_space;
-    if (flags & SERVER_CTX_TLS) to->tls = from->tls;
 }
 
 /* gets the current impersonation token */
@@ -1836,10 +1843,24 @@ DECL_HANDLER(init_first_thread)
     {
         reply->inproc_device = FSYNC_USED_BY_SERVER;
     }
+	else if (do_esync())
+    {
+        reply->inproc_device = ESYNC_USED_BY_SERVER;
+		send_client_fd(process, esync_get_shm_fd(), reply->inproc_device);
+    }
     else if ((fd = get_inproc_device_fd()) >= 0)
     {
-        reply->inproc_device = get_process_id( process ) | 1;
-        send_client_fd( process, fd, reply->inproc_device );
+#ifdef __ANDROID__
+        /* userspace ntsync needs no device fd; the client attaches to the
+         * shared-memory region itself */
+        if (ntsync_userspace_active())
+            reply->inproc_device = NTSYNC_ANDROID_USED_BY_SERVER;
+        else
+#endif
+        {
+            reply->inproc_device = get_process_id( process ) | 1;
+            send_client_fd( process, fd, reply->inproc_device );
+        }
     }
 }
 
@@ -2479,7 +2500,9 @@ DECL_HANDLER(get_inproc_alert_fd)
     int fd;
 
     if ((fd = get_inproc_sync_fd( current->alert_sync )) < 0) set_error( STATUS_INVALID_PARAMETER );
-    else if (do_fsync()) reply->fsync_shm_idx = fd;
+    else if (do_fsync()) reply->sync_shm_idx = fd;
+    /* userspace ntsync alert event handle; valid in every process */
+    else if (ntsync_userspace_active()) reply->sync_shm_idx = fd;
     else
     {
         reply->handle = get_thread_id( current ) | 1; /* arbitrary token */

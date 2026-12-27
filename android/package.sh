@@ -20,6 +20,8 @@ if [ "$ABI" = arm64-v8a ]; then U="$L/aarch64-unix"; W="$L/aarch64-windows"; els
 find "$R" -type f \( -name '*.dll' -o -name '*.exe' -o -name '*.drv' -o -name '*.sys' -o -name '*.so' -o -name '*.ocx' -o -name '*.cpl' -o -name '*.acm' \) \
   | xargs -P8 -n20 "$MINGW/llvm-strip" --strip-debug 2>/dev/null || true
 [ -n "$FT" ] && cp "$FT/lib/libfreetype.so" "$U/"
+# licence of the statically linked ntsync library
+[ -f "$BUILD/deps/ntsync-android.LICENSE" ] && cp "$BUILD/deps/ntsync-android.LICENSE" "$R/"
 ( cd "$OUT" && tar cf - "winedroid-$ABI" | xz -T0 -6 > "winedroid-$ABI.tar.xz" )
 rm -rf "$STAGE"
 echo "$OUT/winedroid-$ABI.tar.xz"

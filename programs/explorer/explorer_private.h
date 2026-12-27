@@ -26,6 +26,18 @@ extern void initialize_systray( BOOL using_root, BOOL enable_shell, BOOL show_sy
 extern void initialize_appbar(void);
 extern void handle_parent_notify( HWND hwnd, WPARAM wp );
 extern void do_startmenu( HWND owner );
+extern void do_xp_startmenu( HWND tray );
+extern void do_win10_startmenu( HWND tray );
+extern void do_run_dialog(void);
+extern BOOL is_win10_style(void);
+extern COLORREF get_accent_color(void);
+extern void show_theme_settings(void);
+extern UINT get_taskbar_scheme(void);
+extern UINT get_taskbar_palette(void);
+extern void show_desktop_menu( HWND hwnd, LPARAM lparam );
+extern HICON get_shortcut_icon( const WCHAR *path );
+extern BOOL paint_xp_wallpaper( HWND hwnd, HDC hdc );
+extern void reset_xp_wallpaper(void);
 extern LRESULT menu_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 
 #endif  /* __WINE_EXPLORER_PRIVATE_H */

@@ -683,6 +683,10 @@ static BOOL nulldrv_SetIMECompositionRect( HWND hwnd, RECT rect )
     return FALSE;
 }
 
+static void nulldrv_SetIMEInputActive( HWND hwnd, BOOL active )
+{
+}
+
 static LRESULT nulldrv_DesktopWindowProc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
 {
     return default_window_proc( hwnd, msg, wparam, lparam, FALSE );
@@ -896,6 +900,13 @@ static void nulldrv_MoveWindowBits( HWND hwnd, const struct window_rects *old_re
 static void nulldrv_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                       const struct window_rects *new_rects, struct window_surface *surface )
 {
+}
+
+/* TRUE: windows with GL/Vulkan clients get no window surface (the driver draws their frame).
+ * A driver that can't draw outside a window surface returns FALSE to keep one for the frame. */
+static BOOL nulldrv_ClipClientSurfaces( HWND hwnd )
+{
+    return TRUE;
 }
 
 static BOOL nulldrv_SystemParametersInfo( UINT action, UINT int_param, void *ptr_param, UINT flags )
@@ -1116,6 +1127,11 @@ static BOOL loaderdrv_SetIMECompositionRect( HWND hwnd, RECT rect )
     return load_driver()->pSetIMECompositionRect( hwnd, rect );
 }
 
+static void loaderdrv_SetIMEInputActive( HWND hwnd, BOOL active )
+{
+    load_driver()->pSetIMEInputActive( hwnd, active );
+}
+
 static LONG loaderdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HWND hwnd,
                                              DWORD flags, LPVOID lparam )
 {
@@ -1266,6 +1282,7 @@ static const struct user_driver_funcs lazy_load_driver =
     loaderdrv_ImeProcessKey,
     loaderdrv_NotifyIMEStatus,
     loaderdrv_SetIMECompositionRect,
+    loaderdrv_SetIMEInputActive,
     /* cursor/icon functions */
     nulldrv_DestroyCursorIcon,
     loaderdrv_SetCursor,
@@ -1315,6 +1332,7 @@ static const struct user_driver_funcs lazy_load_driver =
     nulldrv_CreateWindowSurface,
     nulldrv_MoveWindowBits,
     nulldrv_WindowPosChanged,
+    nulldrv_ClipClientSurfaces,
     /* system parameters */
     nulldrv_SystemParametersInfo,
     /* wintab support */
@@ -1371,6 +1389,7 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
     SET_USER_FUNC(ImeProcessKey);
     SET_USER_FUNC(NotifyIMEStatus);
     SET_USER_FUNC(SetIMECompositionRect);
+    SET_USER_FUNC(SetIMEInputActive);
     SET_USER_FUNC(DestroyCursorIcon);
     SET_USER_FUNC(SetCursor);
     SET_USER_FUNC(GetCursorPos);
@@ -1415,6 +1434,7 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
     SET_USER_FUNC(CreateWindowSurface);
     SET_USER_FUNC(MoveWindowBits);
     SET_USER_FUNC(WindowPosChanged);
+    SET_USER_FUNC(ClipClientSurfaces);
     SET_USER_FUNC(SystemParametersInfo);
     SET_USER_FUNC(WintabProc);
     SET_USER_FUNC(VulkanInit);

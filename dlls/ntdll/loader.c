@@ -108,6 +108,9 @@ struct dll_dir_entry
 
 static struct list dll_dir_list = LIST_INIT( dll_dir_list );  /* extra dirs from LdrAddDllDirectory */
 
+#define IS_OPTION_TRUE(ch) ((ch) == 'y' || (ch) == 'Y' || (ch) == 't' || (ch) == 'T' || (ch) == '1')
+static BOOL hide_wine_exports = FALSE;  /* hide the wine_get_* ntdll exports from applications */
+
 struct ldr_notification
 {
     struct list                    entry;
@@ -128,7 +131,6 @@ static const char * const reason_names[] =
 struct file_id
 {
     BYTE ObjectId[16];
-    BYTE BirthVolumeId[16];
 };
 
 #define HASH_MAP_SIZE 32
@@ -1162,6 +1164,28 @@ static int use_lsteamclient(void)
     return use;
 }
 
+/* lsteamclient redirect opt-in. Stock Proton redirects every steamclient(64) /
+ * gameoverlayrenderer(64) image to lsteamclient.dll whenever that builtin can be loaded,
+ * unless PROTON_DISABLE_LSTEAMCLIENT is set. On Android the layer ships lsteamclient for
+ * one launch mode only (a native Steam host outside Wine), while the default launch modes
+ * rely on their own PE steamclient (Valve's, or a Goldberg/gbe one) staying unredirected.
+ * So the redirect in build_module() additionally requires WINE_LSTEAMCLIENT to be set to
+ * something other than "0". Unset: no redirect and lsteamclient.dll is never loaded, i.e.
+ * the same result as a layer without lsteamclient. use_lsteamclient() and the import_dll()
+ * tier0/vstdlib rewrite keep their stock PROTON_DISABLE_LSTEAMCLIENT semantics. */
+static int lsteamclient_opted_in(void)
+{
+    WCHAR env[16];
+    static int opt_in = -1;
+
+    if (opt_in != -1) return opt_in;
+
+    opt_in = get_env( L"WINE_LSTEAMCLIENT", env, sizeof(env) ) && env[0] && env[0] != '0';
+    if (opt_in)
+        TRACE("lsteamclient redirect enabled (WINE_LSTEAMCLIENT).\n");
+    return opt_in;
+}
+
 /*************************************************************************
  *		import_dll
  *
@@ -2144,6 +2168,157 @@ NTSTATUS WINAPI LdrUnlockLoaderLock( ULONG flags, ULONG_PTR magic )
 }
 
 
+/***********************************************************************
+ *           hidden_exports_init
+ *
+ * Reads HKCU\Software\Wine[\AppDefaults\app.exe] HideWineExports (wine-staging) or the
+ * WINE_HIDE_EXPORTS environment variable. Some anti-tamper and anti-cheat code looks
+ * for wine_get_version and quits the game when it finds it.
+ */
+static void hidden_exports_init( const WCHAR *appname )
+{
+    static const WCHAR configW[] = L"Software\\Wine";
+    static const WCHAR appdefaultsW[] = L"AppDefaults\\";
+    static const WCHAR hideWineExportsW[] = L"HideWineExports";
+    static const WCHAR envW[] = L"WINE_HIDE_EXPORTS";
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING nameW, valueW;
+    HANDLE root, config_key, hkey;
+    BOOL got_value = FALSE;
+    WCHAR env[8];
+    char tmp[80];
+    DWORD dummy;
+
+    RtlInitUnicodeString( &nameW, envW );
+    valueW.Buffer = env;
+    valueW.Length = 0;
+    valueW.MaximumLength = sizeof(env);
+    if (!RtlQueryEnvironmentVariable_U( NULL, &nameW, &valueW ) && valueW.Length)
+    {
+        hide_wine_exports = IS_OPTION_TRUE( env[0] );
+        return;
+    }
+
+    RtlOpenCurrentUser( KEY_ALL_ACCESS, &root );
+    attr.Length = sizeof(attr);
+    attr.RootDirectory = root;
+    attr.ObjectName = &nameW;
+    attr.Attributes = OBJ_CASE_INSENSITIVE;
+    attr.SecurityDescriptor = NULL;
+    attr.SecurityQualityOfService = NULL;
+    RtlInitUnicodeString( &nameW, configW );
+
+    /* @@ Wine registry key: HKCU\Software\Wine */
+    if (NtOpenKey( &config_key, KEY_QUERY_VALUE, &attr )) config_key = 0;
+    NtClose( root );
+    if (!config_key) return;
+
+    if (appname && *appname)
+    {
+        const WCHAR *p;
+        WCHAR appversion[MAX_PATH+20];
+
+        if ((p = wcsrchr( appname, '/' ))) appname = p + 1;
+        if ((p = wcsrchr( appname, '\\' ))) appname = p + 1;
+
+        wcscpy( appversion, appdefaultsW );
+        wcscat( appversion, appname );
+        RtlInitUnicodeString( &nameW, appversion );
+        attr.RootDirectory = config_key;
+
+        /* @@ Wine registry key: HKCU\Software\Wine\AppDefaults\app.exe */
+        if (!NtOpenKey( &hkey, KEY_QUERY_VALUE, &attr ))
+        {
+            RtlInitUnicodeString( &nameW, hideWineExportsW );
+            if (!NtQueryValueKey( hkey, &nameW, KeyValuePartialInformation, tmp, sizeof(tmp), &dummy ))
+            {
+                WCHAR *str = (WCHAR *)((KEY_VALUE_PARTIAL_INFORMATION *)tmp)->Data;
+                hide_wine_exports = IS_OPTION_TRUE( str[0] );
+                got_value = TRUE;
+            }
+            NtClose( hkey );
+        }
+    }
+
+    if (!got_value)
+    {
+        RtlInitUnicodeString( &nameW, hideWineExportsW );
+        if (!NtQueryValueKey( config_key, &nameW, KeyValuePartialInformation, tmp, sizeof(tmp), &dummy ))
+        {
+            WCHAR *str = (WCHAR *)((KEY_VALUE_PARTIAL_INFORMATION *)tmp)->Data;
+            hide_wine_exports = IS_OPTION_TRUE( str[0] );
+        }
+    }
+
+    NtClose( config_key );
+}
+
+
+/* EA's Steam and Epic launchers (EA app 13.836) cut every launch environment value longer than
+ * 1024 characters when GetProcAddress( ntdll, "wine_get_version" ) succeeds. That breaks the
+ * ~4 KB EA access token handed to Origin-era games in EALaunchUserAuthToken (OOA activation fails
+ * with AUTHENTICATION_FAILED). Hide the wine_get_* exports from those launchers only, by name,
+ * which also works for x64 callers in ARM64EC processes. */
+static BOOL hide_wine_exports_from_app(void)
+{
+    static const WCHAR *apps[] = { L"easteamlauncher.exe", L"eaegslauncher.exe" };
+    const RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
+    const WCHAR *path, *base;
+    unsigned int i, len;
+
+    if (!params || !params->ImagePathName.Buffer) return FALSE;
+    path = params->ImagePathName.Buffer;
+    len = params->ImagePathName.Length / sizeof(WCHAR);
+    for (base = path + len; base > path && base[-1] != '\\' && base[-1] != '/'; base--) ;
+    len -= base - path;
+    for (i = 0; i < ARRAY_SIZE(apps); i++)
+    {
+        if (len != wcslen( apps[i] ) || wcsnicmp( base, apps[i], len )) continue;
+        FIXME( "HACK: hiding wine_get_* exports from %s.\n", debugstr_wn( base, len ) );
+        return TRUE;
+    }
+    return FALSE;
+}
+
+
+/***********************************************************************
+ *           hide_wine_exports_in_table
+ *
+ * Rename wine_get_version, wine_get_build_id and wine_get_host_version in
+ * ntdll's export name table (wine_get_ -> wine_gxt_: same length and the same
+ * place in the sorted table). Anti-cheat code walks the table itself, so
+ * filtering LdrGetProcedureAddress is not enough.
+ */
+static void hide_wine_exports_in_table( HMODULE module )
+{
+    static const char * const hidden[] = { "version", "build_id", "host_version" };
+    const IMAGE_EXPORT_DIRECTORY *exports;
+    const DWORD *names;
+    DWORD i, j, exp_size;
+
+    if (!hide_wine_exports && !hide_wine_exports_from_app()) return;
+    if (!(exports = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_EXPORT, &exp_size ))) return;
+    names = get_rva( module, exports->AddressOfNames );
+    for (i = 0; i < exports->NumberOfNames; i++)
+    {
+        char *name = get_rva( module, names[i] );
+        void *addr;
+        SIZE_T size = 1;
+        ULONG old_prot;
+
+        if (*name == '#') name++;
+        if (strncmp( name, "wine_get_", 9 )) continue;
+        for (j = 0; j < ARRAY_SIZE(hidden); j++) if (!strcmp( name + 9, hidden[j] )) break;
+        if (j == ARRAY_SIZE(hidden)) continue;
+        addr = name + 6;
+        if (NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE, &old_prot )) continue;
+        name[6] = 'x';
+        NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, old_prot, &old_prot );
+        TRACE( "hid export %s\n", name );
+    }
+}
+
+
 /******************************************************************
  *		LdrGetProcedureAddress  (NTDLL.@)
  */
@@ -2375,7 +2550,7 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name, 
     basename_len = wcslen(basename);
     if (basename_len >= 4 && !wcscmp(basename + basename_len - 4, L".dll")) basename_len -= 4;
 
-    if (use_lsteamclient() && ((is_steamclient32 = !RtlCompareUnicodeStrings(basename, basename_len, L"steamclient", 11, TRUE)) ||
+    if (use_lsteamclient() && lsteamclient_opted_in() && ((is_steamclient32 = !RtlCompareUnicodeStrings(basename, basename_len, L"steamclient", 11, TRUE)) ||
          !RtlCompareUnicodeStrings(basename, basename_len, L"steamclient64", 13, TRUE) ||
          !RtlCompareUnicodeStrings(basename, basename_len, L"gameoverlayrenderer", 19, TRUE) ||
          !RtlCompareUnicodeStrings(basename, basename_len, L"gameoverlayrenderer64", 21, TRUE)) &&
@@ -2492,6 +2667,8 @@ static void build_ntdll_module(void)
     node_ntdll = wm->ldr.DdagNode;
     if (TRACE_ON(relay)) RELAY_SetupDLL( module );
     TRACE_(loaddll)( "Loaded %s at %p: builtin\n", debugstr_w(wm->ldr.FullDllName.Buffer), module);
+    hidden_exports_init( wm->ldr.FullDllName.Buffer );
+    hide_wine_exports_in_table( module );
 }
 
 
@@ -2812,6 +2989,39 @@ static NTSTATUS get_dll_load_path_search_flags( LPCWSTR module, DWORD flags, WCH
 }
 
 
+static NTSTATUS find_builtin_without_file( const WCHAR *name, UNICODE_STRING *new_name,
+                                           WINE_MODREF **pwm, HANDLE *mapping,
+                                           SECTION_IMAGE_INFORMATION *image_info, struct file_id *id,
+                                           BOOL driver_fallback );
+
+/* An old prefix can contain x64 Wine drivers even though winedevice is native ARM64.
+ * Only replace Wine's own drivers in system32, never arbitrary native images. */
+static BOOL is_stale_builtin_driver( HANDLE file, const UNICODE_STRING *name,
+                                    const SECTION_IMAGE_INFORMATION *info )
+{
+    static const WCHAR dir[] = L"\\??\\C:\\windows\\system32\\drivers\\";
+    static const char builtin[] = "Wine builtin DLL";
+    static const char placeholder[] = "Wine placeholder DLL";
+    char signature[sizeof(placeholder)];
+    LARGE_INTEGER offset;
+    IO_STATUS_BLOCK io;
+    const WCHAR *base;
+    SIZE_T len = name->Length / sizeof(WCHAR);
+
+    if (current_machine != IMAGE_FILE_MACHINE_ARM64 || info->Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        info->SubSystemType != IMAGE_SUBSYSTEM_NATIVE) return FALSE;
+    if (len <= ARRAY_SIZE(dir) - 1 + 4 ||
+        wcsnicmp( name->Buffer, dir, ARRAY_SIZE(dir) - 1 )) return FALSE;
+    base = name->Buffer + ARRAY_SIZE(dir) - 1;
+    if (wcschr( base, '\\' ) || wcschr( base, '/' ) ||
+        wcsnicmp( name->Buffer + len - 4, L".sys", 4 )) return FALSE;
+
+    offset.QuadPart = sizeof(IMAGE_DOS_HEADER);
+    if (NtReadFile( file, 0, NULL, NULL, &io, signature, sizeof(signature), &offset, NULL )) return FALSE;
+    return (io.Information >= sizeof(builtin) && !memcmp( signature, builtin, sizeof(builtin) )) ||
+           (io.Information >= sizeof(placeholder) && !memcmp( signature, placeholder, sizeof(placeholder) ));
+}
+
 /***********************************************************************
  *	open_dll_file
  *
@@ -2846,11 +3056,9 @@ static NTSTATUS open_dll_file( UNICODE_STRING *nt_name, WINE_MODREF **pwm, HANDL
         return STATUS_DLL_NOT_FOUND;
     }
 
-    if (!NtFsControlFile( handle, 0, NULL, NULL, &io, FSCTL_GET_OBJECT_ID, NULL, 0, &fid, sizeof(fid) )
-        && io.Information >= sizeof(fid))
+    if (!NtFsControlFile( handle, 0, NULL, NULL, &io, FSCTL_GET_OBJECT_ID, NULL, 0, &fid, sizeof(fid) ))
     {
-        memcpy( id->ObjectId, fid.ObjectId, sizeof(id->ObjectId) );
-        memcpy( id->BirthVolumeId, fid.BirthVolumeId, sizeof(id->BirthVolumeId) );
+        memcpy( id, fid.ObjectId, sizeof(*id) );
         if ((*pwm = find_fileid_module( id )))
         {
             TRACE( "%s is the same file as existing module %p %s\n", debugstr_w( nt_name->Buffer ),
@@ -2869,10 +3077,22 @@ static NTSTATUS open_dll_file( UNICODE_STRING *nt_name, WINE_MODREF **pwm, HANDL
         NtQuerySection( *mapping, SectionImageInformation, image_info, sizeof(*image_info), NULL );
         if (!is_valid_binary( handle, image_info ))
         {
+            BOOL retry_builtin = is_stale_builtin_driver( handle, nt_name, image_info );
+
             TRACE( "%s is for arch %x, continuing search\n", debugstr_us(nt_name), image_info->Machine );
             status = STATUS_NOT_SUPPORTED;
             NtClose( *mapping );
             *mapping = NULL;
+            if (retry_builtin)
+            {
+                UNICODE_STRING builtin_name = { 0 };
+
+                status = find_builtin_without_file( wcsrchr( nt_name->Buffer, '\\' ) + 1,
+                                                    &builtin_name, pwm, mapping, image_info, id, TRUE );
+                WARN( "GN-DRIVER-ARCH: %s native builtin lookup status %lx\n", debugstr_us(nt_name), status );
+                RtlFreeUnicodeString( &builtin_name );
+                if (status) status = STATUS_NOT_SUPPORTED;
+            }
         }
     }
     NtClose( handle );
@@ -3271,11 +3491,12 @@ static NTSTATUS get_env_var( const WCHAR *name, SIZE_T extra, UNICODE_STRING *re
  *	find_builtin_without_file
  *
  * Find a builtin dll when the corresponding file cannot be found in the prefix.
- * This is used during prefix bootstrap.
+ * This is used during prefix bootstrap and to replace stale builtin drivers.
  */
 static NTSTATUS find_builtin_without_file( const WCHAR *name, UNICODE_STRING *new_name,
                                            WINE_MODREF **pwm, HANDLE *mapping,
-                                           SECTION_IMAGE_INFORMATION *image_info, struct file_id *id )
+                                           SECTION_IMAGE_INFORMATION *image_info, struct file_id *id,
+                                           BOOL driver_fallback )
 {
     const WCHAR *ext;
     WCHAR dllpath[32];
@@ -3285,7 +3506,7 @@ static NTSTATUS find_builtin_without_file( const WCHAR *name, UNICODE_STRING *ne
 
     if (contains_path( name )) return status;
 
-    if (!is_prefix_bootstrap)
+    if (!is_prefix_bootstrap && !driver_fallback)
     {
         /* 16-bit files can't be loaded from the prefix */
         if (!name[1] || wcscmp( name + wcslen(name) - 2, L"16" )) return status;
@@ -3467,7 +3688,7 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
     {
         status = search_dll_file( load_path, libname, nt_name, pwm, mapping, image_info, id );
         if (status == STATUS_DLL_NOT_FOUND)
-            status = find_builtin_without_file( libname, nt_name, pwm, mapping, image_info, id );
+            status = find_builtin_without_file( libname, nt_name, pwm, mapping, image_info, id, FALSE );
     }
     else if (!(status = RtlDosPathNameToNtPathName_U_WithStatus( libname, nt_name, NULL, NULL )))
         status = open_dll_file( nt_name, pwm, mapping, image_info, id );
@@ -4520,6 +4741,7 @@ static void build_wow64_main_module(void)
 static void (WINAPI *pWow64LdrpInitialize)( CONTEXT *ctx );
 
 void (WINAPI *pWow64PrepareForException)( EXCEPTION_RECORD *rec, CONTEXT *context ) = NULL;
+NTSTATUS (WINAPI *pWow64SuspendLocalThread)( HANDLE thread, ULONG *count ) = NULL;
 
 static void init_wow64( CONTEXT *context )
 {
@@ -4544,6 +4766,7 @@ static void init_wow64( CONTEXT *context )
 
         GET_PTR( Wow64LdrpInitialize );
         GET_PTR( Wow64PrepareForException );
+        GET_PTR( Wow64SuspendLocalThread );
 #undef GET_PTR
         imports_fixup_done = TRUE;
     }
@@ -4623,6 +4846,44 @@ static void release_address_space(void)
 #endif
 }
 
+/* GOG Galaxy (GalaxyClient.exe) hands each web page from its QtWebEngine device to its D3D11 window
+ * device as a texture shared by NT handle. DXVK cannot open those handles on Android ("Failed to open
+ * shared NT handle"), so the window stayed white. Chromium without the GPU alone was not enough (its
+ * D3D11 compositor still shared textures); with Qt Quick on its software backend as well, the page is
+ * composited in memory and no texture is shared. Set it inside the process: Galaxy is relaunched by its service with a fresh environment
+ * (/deelevated), so a variable set outside never reaches it. A value already set is left alone. */
+static void apply_app_environment_hacks(void)
+{
+    static const struct { const WCHAR *app, *name, *value; } hacks[] =
+    {
+        { L"galaxyclient.exe", L"QTWEBENGINE_CHROMIUM_FLAGS", L"--disable-gpu --disable-gpu-compositing" },
+        { L"galaxyclient.exe", L"QT_QUICK_BACKEND", L"software" },
+    };
+    const RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
+    const WCHAR *path, *base;
+    unsigned int i, len;
+    UNICODE_STRING name, value;
+    WCHAR buf[2];
+
+    if (!params || !params->ImagePathName.Buffer) return;
+    path = params->ImagePathName.Buffer;
+    len = params->ImagePathName.Length / sizeof(WCHAR);
+    for (base = path + len; base > path && base[-1] != '\\' && base[-1] != '/'; base--) ;
+    len -= base - path;
+    for (i = 0; i < ARRAY_SIZE(hacks); i++)
+    {
+        if (len != wcslen( hacks[i].app ) || wcsnicmp( base, hacks[i].app, len )) continue;
+        RtlInitUnicodeString( &name, hacks[i].name );
+        value.Buffer = buf;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buf);
+        if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) != STATUS_VARIABLE_NOT_FOUND) continue;
+        RtlInitUnicodeString( &value, hacks[i].value );
+        RtlSetEnvironmentVariable( NULL, &name, &value );
+        FIXME( "HACK: %s: set %s=%s.\n", debugstr_w(hacks[i].app), debugstr_w(hacks[i].name), debugstr_w(hacks[i].value) );
+    }
+}
+
 /******************************************************************
  *		loader_init
  *
@@ -4692,6 +4953,7 @@ void loader_init( CONTEXT *context, void **entry )
             InitializeListHead( &hash_table[i] );
 
         init_user_process_params();
+        apply_app_environment_hacks();
         load_global_options();
         version_init();
         open_known_dll_ntdir();

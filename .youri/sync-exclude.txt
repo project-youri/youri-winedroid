@@ -1,7 +1,6 @@
 .github
 .gitlab-ci.yml
 UPSTREAM
-android
 build-scripts
 configure
 dlls/amd_ags_x64
@@ -20,3 +19,4 @@ dlls/winewayland.drv
 dlls/winex11.drv
 include/config.h.in
 lsteamclient
+dlls/winedirectaudio.drv

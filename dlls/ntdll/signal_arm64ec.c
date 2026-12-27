@@ -52,6 +52,7 @@ static void     (WINAPI *pBTCpu64NotifyReadFile)(HANDLE,void*,SIZE_T,BOOL,NTSTAT
 static void     (WINAPI *pBeginSimulation)(void);
 static void     (WINAPI *pFlushInstructionCacheHeavy)(const void*,SIZE_T);
 static NTSTATUS (WINAPI *pNotifyMapViewOfSection)(void*,void*,void*,SIZE_T,ULONG,ULONG);
+static ULONG    *pBTCpu64NotifyNonImageViews;
 static void     (WINAPI *pNotifyMemoryAlloc)(void*,SIZE_T,ULONG,ULONG,BOOL,NTSTATUS);
 static void     (WINAPI *pNotifyMemoryFree)(void*,SIZE_T,ULONG,BOOL,NTSTATUS);
 static void     (WINAPI *pNotifyMemoryProtect)(void*,SIZE_T,ULONG,BOOL,NTSTATUS);
@@ -62,6 +63,8 @@ static void     (WINAPI *pResetToConsistentState)(EXCEPTION_RECORD*,CONTEXT*,ARM
 static NTSTATUS (WINAPI *pThreadInit)(void);
 static void     (WINAPI *pThreadTerm)(HANDLE,LONG);
 static void     (WINAPI *pUpdateProcessorInformation)(SYSTEM_CPU_INFORMATION*);
+
+void dispatch_emulation( ARM64_NT_CONTEXT *arm_ctx );
 
 static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX];
 static BYTE KiUserExceptionDispatcher_orig[16]; /* to detect patching */
@@ -94,7 +97,7 @@ static inline void leave_syscall_callback(void)
 
     cpu_area->InSyscallCallback = 0;
 
-    if (!cpu_area->InSimulation && cpu_area->SuspendDoorbell && *cpu_area->SuspendDoorbell)
+    if (cpu_area->SuspendDoorbell && *cpu_area->SuspendDoorbell)
     {
         RtlCaptureContext( &ctx );
         if (*cpu_area->SuspendDoorbell) NtContinue( &ctx, FALSE );
@@ -221,6 +224,7 @@ NTSTATUS arm64ec_process_init( HMODULE module )
     GET_PTR( ThreadTerm );
     GET_PTR( UpdateProcessorInformation );
 #undef GET_PTR
+    pBTCpu64NotifyNonImageViews = RtlFindExportedRoutineByName( module, "BTCpu64NotifyNonImageViews" );
 
     RtlGetCurrentPeb()->ChpeV2ProcessInfo = info;
     info->NativeMachineType = IMAGE_FILE_MACHINE_ARM64;
@@ -663,19 +667,43 @@ NTSTATUS SYSCALL_API NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE
     return status;
 }
 
+static BOOL can_continue_in_emulator( const CONTEXT *context, ULONG_PTR frame )
+{
+    CHPE_V2_CPU_AREA_INFO *cpu_area = get_arm64ec_cpu_area();
+
+    if (!pBeginSimulation) return FALSE;
+    if ((context->ContextFlags & CONTEXT_AMD64_FULL) != CONTEXT_AMD64_FULL) return FALSE;
+    if (RtlIsEcCode( context->Rip )) return FALSE;
+    if (frame >= context->Rsp &&
+        (frame < cpu_area->EmulatorStackLimit || frame > cpu_area->EmulatorStackBase)) return FALSE;
+    if (NtCurrentTeb()->Peb->BeingDebugged) return FALSE;
+    if (cpu_area->SuspendDoorbell && *cpu_area->SuspendDoorbell) return FALSE;
+    return TRUE;
+}
+
 NTSTATUS SYSCALL_API NtContinue( CONTEXT *context, BOOLEAN alertable )
 {
     ARM64_NT_CONTEXT arm_ctx;
 
     context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context );
+    if (!alertable && can_continue_in_emulator( context, (ULONG_PTR)__builtin_frame_address(0) ))
+        dispatch_emulation( &arm_ctx );
     return syscall_NtContinue( &arm_ctx, alertable );
 }
 
 NTSTATUS SYSCALL_API NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
 {
     ARM64_NT_CONTEXT arm_ctx;
+    BOOL alertable;
+
+    if ((UINT_PTR)args > 0xff)
+        alertable = args->ContinueFlags & KCONTINUE_FLAG_TEST_ALERT;
+    else
+        alertable = !!args;
 
     context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context );
+    if (!alertable && can_continue_in_emulator( context, (ULONG_PTR)__builtin_frame_address(0) ))
+        dispatch_emulation( &arm_ctx );
     return syscall_NtContinueEx( &arm_ctx, args );
 }
 
@@ -718,8 +746,12 @@ NTSTATUS SYSCALL_API NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_
 
 NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
 {
-    ARM64_NT_CONTEXT arm_ctx = { .ContextFlags = ctx_flags_x64_to_arm( context->ContextFlags ) };
-    NTSTATUS status = syscall_NtGetContextThread( handle, &arm_ctx );
+    ARM64_NT_CONTEXT arm_ctx;
+    NTSTATUS status;
+
+    if (!context) return STATUS_ACCESS_VIOLATION;
+    arm_ctx = (ARM64_NT_CONTEXT){ .ContextFlags = ctx_flags_x64_to_arm( context->ContextFlags ) };
+    status = syscall_NtGetContextThread( handle, &arm_ctx );
 
     if (!status) context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_ctx );
     return status;
@@ -732,8 +764,18 @@ static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size, 
     NTSTATUS status;
 
     if (!pNotifyMapViewOfSection) return;
-    if (!NtCurrentTeb()->Tib.ArbitraryUserPointer) return;
-    if (NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL )) return;
+
+    /* Image sections are only reported for loads performed by the loader. Views of non-image
+     * sections are reported when the emulator says it can track them (protectors that double-map
+     * one pagefile-backed section, executable at one address and writable at another, depend on
+     * that); an emulator without the flag expects a PE header and must not be told about them. */
+    status = NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL );
+    if (status == STATUS_SECTION_NOT_IMAGE)
+    {
+        if (!pBTCpu64NotifyNonImageViews || !*pBTCpu64NotifyNonImageViews) return;
+    }
+    else if (status) return;
+    else if (!NtCurrentTeb()->Tib.ArbitraryUserPointer) return;
     status = pNotifyMapViewOfSection( NULL, addr, NULL, size, alloc, protect );
     if (NT_SUCCESS(status)) return;
     NtUnmapViewOfSection( GetCurrentProcess(), addr );
@@ -963,10 +1005,16 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
     CROSS_PROCESS_WORK_LIST *list = (void *)info->CrossProcessWorkList;
     CROSS_PROCESS_WORK_ENTRY *entry;
     BOOLEAN flush = FALSE;
+    BOOL callback;
     UINT next;
 
     if (!list) return;
     entry = RtlWow64PopAllCrossProcessWorkFromWorkList( &list->work_list, &flush );
+    if (!entry && !flush) return;
+
+    /* the emulator may allocate or free memory while it applies the work; those calls
+     * must not be reported back to it, as for any other emulator callback */
+    callback = enter_syscall_callback();
 
     if (flush)
     {
@@ -977,6 +1025,7 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
             RtlWow64PushCrossProcessWorkOntoFreeList( &list->free_list, entry );
             entry = next ? CROSS_PROCESS_LIST_ENTRY( &list->work_list, next ) : NULL;
         }
+        if (callback) leave_syscall_callback();
         return;
     }
 
@@ -1019,6 +1068,7 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
         RtlWow64PushCrossProcessWorkOntoFreeList( &list->free_list, entry );
         entry = next ? CROSS_PROCESS_LIST_ENTRY( &list->work_list, next ) : NULL;
     }
+    if (callback) leave_syscall_callback();
 }
 
 
@@ -1175,6 +1225,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
     ARM64EC_NT_CONTEXT context;
     NTSTATUS status;
     ULONG_PTR frame;
+    ULONG64 prev_pc, prev_sp;
     DWORD res;
 
     context.AMD64_Context = *orig_context;
@@ -1187,8 +1238,29 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
 
     for (;;)
     {
+        /* A frame that unwound to a stack pointer outside both stacks (seen at a game's exit: the module's
+         * relocation delta) would make the next unwind read through it, fault inside this loop and start a
+         * new dispatch that faults the same way, until the stack overflows. */
+        if (!is_valid_arm64ec_frame( context.Sp ))
+        {
+            ERR( "invalid stack pointer %I64x (%p-%p)\n", context.Sp,
+                 NtCurrentTeb()->Tib.StackLimit, NtCurrentTeb()->Tib.StackBase );
+            rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
+            break;
+        }
+        prev_pc = context.Pc;
+        prev_sp = context.Sp;
         status = virtual_unwind( UNW_FLAG_EHANDLER, &dispatch, &context, need_backtrace( rec->ExceptionCode ) );
         if (status != STATUS_SUCCESS) return status;
+
+        /* Code without unwind data that unwinds to itself (an emulator's dispatcher, for one) would be
+         * walked forever; stop as for an invalid frame. */
+        if (context.Pc == prev_pc && context.Sp == prev_sp)
+        {
+            ERR( "unwind made no progress at pc %I64x sp %I64x\n", prev_pc, prev_sp );
+            rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
+            break;
+        }
 
     unwind_done:
         if (!dispatch.EstablisherFrame) break;
@@ -1278,6 +1350,7 @@ void dispatch_emulation( ARM64_NT_CONTEXT *arm_ctx )
 
     RtlInitializeExtendedContext( context, ctx_flags_arm_to_x64( arm_ctx->ContextFlags), &xctx );
     context_arm_to_x64( context, arm_ctx );
+    get_arm64ec_cpu_area()->InSimulation = 1;
     pBeginSimulation();
 }
 __ASM_GLOBAL_FUNC( "#KiUserEmulationDispatcher",
@@ -1302,7 +1375,6 @@ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
     else context->X8 = STATUS_INVALID_SYSTEM_SERVICE;  /* set return value in rax */
 
     /* return to x64 code so that the syscall entry thunk is invoked properly */
-    get_arm64ec_cpu_area()->InSimulation = 1;
     dispatch_emulation( context );
 }
 
@@ -1410,8 +1482,16 @@ __ASM_GLOBAL_FUNC( "#KiUserCallbackDispatcher",
  */
 BOOLEAN WINAPI RtlIsEcCode( ULONG_PTR ptr )
 {
-    const UINT64 *map = (const UINT64 *)NtCurrentTeb()->Peb->EcCodeBitMap;
-    ULONG_PTR page = ptr / page_size;
+    const UINT64 *map;
+    ULONG_PTR page;
+
+    /* Anything outside the user address space cannot be EC code; the bitmap only covers
+     * address_space_limit (47 bits), and unwinding a corrupt frame (Denuvo, NFS Heat) can
+     * hand us garbage pointers -- Windows returns FALSE here instead of faulting. */
+    if (ptr >> 47) return FALSE;
+
+    map = (const UINT64 *)NtCurrentTeb()->Peb->EcCodeBitMap;
+    page = ptr / page_size;
     return (map[page / 64] >> (page & 63)) & 1;
 }
 
@@ -1426,25 +1506,23 @@ static void unwind_one_frame( CONTEXT *context )
     RtlVirtualUnwind( UNW_FLAG_NHANDLER, base, pc, func, context, &data, &frame, NULL );
 }
 
-static void __attribute__((used)) unwind_entry_thunk( CONTEXT *context )
-{
-    CONTEXT unwind_context = *context;
-    unwind_one_frame( &unwind_context );
-    /* if the caller is emulated, we're in an entry thunk, so use the caller's context instead */
-    if (!RtlIsEcCode( unwind_context.Rip ))
-        memcpy( &context->Rax, &unwind_context.Rax, offsetof(CONTEXT,FltSave) - offsetof(CONTEXT,Rax) );
-}
-
 /* capture context information; helper for RtlCaptureContext */
 static void __attribute__((used)) capture_context( CONTEXT *context, UINT cpsr, UINT fpcr, UINT fpsr )
 {
+    CONTEXT unwind_context;
+
     context->ContextFlags = CONTEXT_AMD64_FULL;
     context->EFlags = cpsr_to_eflags( cpsr );
     context->MxCsr = fpcsr_to_mxcsr( fpcr, fpsr );
     context->FltSave.ControlWord = 0x27f;
     context->FltSave.StatusWord = 0;
     context->FltSave.MxCsr = context->MxCsr;
-    unwind_entry_thunk( context );
+
+    /* unwind one level to get register values from caller function */
+    unwind_context = *context;
+    unwind_one_frame( &unwind_context );
+    if (!RtlIsEcCode( unwind_context.Rip ))
+        memcpy( &context->Rax, &unwind_context.Rax, offsetof(CONTEXT,FltSave) - offsetof(CONTEXT,Rax) );
 }
 
 /***********************************************************************
@@ -1694,8 +1772,24 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
 
     for (;;)
     {
+        ULONG64 prev_pc = new_context.Pc, prev_sp = new_context.Sp;
+
+        if (!is_valid_arm64ec_frame( new_context.Sp ))
+        {
+            ERR( "invalid stack pointer %I64x (%p-%p)\n", new_context.Sp,
+                 NtCurrentTeb()->Tib.StackLimit, NtCurrentTeb()->Tib.StackBase );
+            rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
+            break;
+        }
         status = virtual_unwind( UNW_FLAG_UHANDLER, &dispatch, &new_context, FALSE );
         if (status != STATUS_SUCCESS) raise_status( status, rec );
+
+        if (new_context.Pc == prev_pc && new_context.Sp == prev_sp)
+        {
+            ERR( "unwind made no progress at pc %I64x sp %I64x\n", prev_pc, prev_sp );
+            rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
+            break;
+        }
 
     unwind_done:
         if (!dispatch.EstablisherFrame) break;
@@ -1848,6 +1942,13 @@ BOOLEAN WINAPI RtlIsProcessorFeaturePresent( UINT feature )
     return emulated_processor_features[feature];
 }
 
+/***********************************************************************
+ *              RtlWow64SuspendThread (NTDLL.@)
+ */
+NTSTATUS WINAPI RtlWow64SuspendThread( HANDLE thread, ULONG *count )
+{
+    return NtSuspendThread( thread, count );
+}
 
 /*************************************************************************
  *		RtlWalkFrameChain (NTDLL.@)
@@ -1866,6 +1967,7 @@ ULONG WINAPI RtlWalkFrameChain( void **buffer, ULONG count, ULONG flags )
 
     for (i = 0; i < count; i++)
     {
+        if (!is_valid_arm64ec_frame( context.Rsp )) break;
         pc = context.Rip;
         if ((context.ContextFlags & CONTEXT_UNWOUND_TO_CALL) && RtlIsEcCode( pc )) pc -= 4;
         func = RtlLookupFunctionEntry( pc, &base, &table );
@@ -1895,6 +1997,9 @@ NTSTATUS __attribute__((naked)) __wine_unix_call_arm64ec( unixlib_handle_t handl
 }
 
 NTSTATUS (WINAPI *__wine_unix_call_dispatcher_arm64ec)( unixlib_handle_t, unsigned int, void * ) = __wine_unix_call_arm64ec;
+
+/* Tells the emulator that EFlags PF/AF survive context conversion in cpsr bits 26/27 (see eflags_to_cpsr) */
+ULONG __wine_arm64ec_extended_eflags = 1;
 
 static void __attribute__((naked)) arm64x_check_call_early(void)
 {
@@ -1931,16 +2036,33 @@ static void __attribute__((naked)) arm64x_check_call(void)
          /* check for fast-forward sequence */
          "ldr x17, .Lffwd_seq\n\t"
          "cmp x16, x17\n\t"
-         "b.ne .Lsyscall\n\t"
+         "b.ne .Lhotpatch\n\t"
          "ldr x16, [x11, #8]\n\t"
          "ldr x17, .Lffwd_seq + 8\n\t"
          "eor x17, x16, x17\n\t"            /* compare only first two bytes */
          "tst x17, #0xffff\n\t"
-         "b.ne .Lexit\n\t"
+         "b.ne .Lffwd_imp\n\t"
          "add x11, x11, #14\n\t"            /* address after jump */
          "lsr x9, x16, #16\n\t"
          "add x11, x11, w9, sxtw\n\t"       /* add offset */
          "ret\n"
+         /* check for fast-forward sequence with an indirect jump */
+         ".Lffwd_imp:\n\t"
+         "and w17, w16, #0xffffff\n\t"
+         "mov w9, #0xff5d\n\t"
+         "movk w9, #0x25, lsl #16\n\t"      /* pop %rbp; jmp *xxx(%rip) */
+         "cmp w17, w9\n\t"
+         "b.ne .Lexit\n\t"
+         "sbfx x9, x16, #24, #32\n\t"       /* offset */
+         "add x16, x11, #15\n\t"            /* address after jump */
+         "ldr x11, [x16, x9]\n\t"
+         "b \"#arm64x_check_call\"\n"       /* restart checks with jump destination */
+         ".Lhotpatch:\n\t"
+         "ldr x17, .Lhotpatch_seq\n\t"
+         "cmp x16, x17\n\t"
+         "b.ne .Lsyscall\n\t"
+         "add x11, x11, #8\n\t"
+         "b .Ljmp\n"
          /* check for syscall sequence */
          ".Lsyscall:\n\t"
          "ldr w17, .Lsyscall_seq\n\t"
@@ -1980,6 +2102,8 @@ static void __attribute__((naked)) arm64x_check_call(void)
          "ret\n"
          ".seh_endproc\n\t"
 
+         ".Lhotpatch_seq:\n\t"
+         ".byte 0x48, 0x8d, 0xa4, 0x24, 0, 0, 0, 0\n"
          ".Lffwd_seq:\n\t"
          ".byte 0x48, 0x8b, 0xc4\n\t"       /* mov  %rsp,%rax */
          ".byte 0x48, 0x89, 0x58, 0x20\n\t" /* mov  %rbx,0x20(%rax) */
@@ -2062,21 +2186,17 @@ void __attribute((naked)) RtlRaiseException( EXCEPTION_RECORD *rec )
          ".seh_endprologue\n\t"
          "add x0, sp, #0x20\n\t"
          "bl \"#RtlCaptureContext\"\n\t"
-         "add x0, sp, #0x20\n\t"       /* context pointer */
-         "add x1, x0, #0x4d0\n\t"      /* orig stack pointer */
-         "str x1, [x0, #0x98]\n\t"     /* context->Rsp */
-         "ldr x1, [sp, #0x10]\n\t"     /* rec */
-         "str x1, [x0, #0x80]\n\t"     /* context->Rcx */
-         "ldr x1, [sp, #0x08]\n\t"     /* return address */
-         "str x1, [x0, #0xf8]\n\t"     /* context->Rip */
-         "ldr w1, [x0, #0x30]\n\t"     /* context->ContextFlags */
-         "orr w1, w1, #0x20000000\n\t" /* CONTEXT_UNWOUND_TO_CALL */
-         "str w1, [x0, #0x30]\n\t"
-         "bl \"#unwind_entry_thunk\"\n\t"
-         "ldr x0, [sp, #0x10]\n\t"     /* rec */
          "add x1, sp, #0x20\n\t"       /* context pointer */
-         "ldr x2, [x1, #0xf8]\n\t"     /* ctx->Rip */
+         "add x0, x1, #0x4d0\n\t"      /* orig stack pointer */
+         "str x0, [x1, #0x98]\n\t"     /* context->Rsp */
+         "ldr x0, [sp, #0x10]\n\t"     /* rec */
+         "str x0, [x1, #0x80]\n\t"     /* context->Rcx */
+         "ldr x2, [sp, #0x08]\n\t"     /* return address */
+         "str x2, [x1, #0xf8]\n\t"     /* context->Rip */
          "str x2, [x0, #0x10]\n\t"     /* rec->ExceptionAddress */
+         "ldr w2, [x1, #0x30]\n\t"     /* context->ContextFlags */
+         "orr w2, w2, #0x20000000\n\t" /* CONTEXT_UNWOUND_TO_CALL */
+         "str w2, [x1, #0x30]\n\t"
          "ldr x3, [x18, #0x60]\n\t"    /* peb */
          "ldrb w2, [x3, #2]\n\t"       /* peb->BeingDebugged */
          "cbnz w2, 1f\n\t"
@@ -2166,9 +2286,9 @@ __ASM_GLOBAL_FUNC( "#process_breakpoint",
                    "brk #0xf000\n\t"
                    "ret\n"
                    "process_breakpoint_handler:\n\t"
-                   "ldr x4, [x2, #0x108]\n\t" /* context->Pc */
+                   "ldr x4, [x2, #0xf8]\n\t"  /* context->Rip */
                    "add x4, x4, #4\n\t"
-                   "str x4, [x2, #0x108]\n\t"
+                   "str x4, [x2, #0xf8]\n\t"
                    "mov w0, #0\n\t"           /* ExceptionContinueExecution */
                    "ret" )
 

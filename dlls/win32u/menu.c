@@ -2385,7 +2385,8 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
 {
     UINT arrow_width = 0, arrow_height = 0;
     HRGN old_clip = NULL, clip;
-    BOOL flat_menu = FALSE;
+    BOOL flat_menu = FALSE, win10;
+    COLORREF win10_fill, win10_text, win10_separator;
     RECT rect, bmprc;
     int bkgnd;
 
@@ -2415,8 +2416,16 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
     NtUserSystemParametersInfo( SPI_GETFLATMENU, 0, &flat_menu, 0 );
     bkgnd = (menu_bar && flat_menu) ? COLOR_MENUBAR : COLOR_MENU;
 
+    win10 = win10_menu_colors( menu_bar, &win10_fill, &win10_text, &win10_separator );
+
     /* Setup colors */
-    if (item->fState & MF_HILITE)
+    if ((item->fState & MF_HILITE) && win10)
+    {
+        NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor,
+                               (item->fState & MF_GRAYED) ? get_sys_color( COLOR_GRAYTEXT ) : win10_text, NULL );
+        NtGdiGetAndSetDCDword( hdc, NtGdiSetBkColor, win10_fill, NULL );
+    }
+    else if (item->fState & MF_HILITE)
     {
         if (menu_bar && !flat_menu)
         {
@@ -2495,7 +2504,14 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
 
     if (menu_bar && (item->fType & MF_SEPARATOR)) goto done;
 
-    if (item->fState & MF_HILITE)
+    if ((item->fState & MF_HILITE) && win10)
+    {
+        HBRUSH brush = NtGdiCreateSolidBrush( win10_fill, 0 );
+
+        fill_rect( hdc, &rect, brush );
+        NtGdiDeleteObjectApp( brush );
+    }
+    else if (item->fState & MF_HILITE)
     {
         if (flat_menu)
         {
@@ -2545,7 +2561,17 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
 
         InflateRect( &rc, -1, 0 );
         rc.top = ( rc.top + rc.bottom) / 2;
-        if (flat_menu)
+        if (win10)
+        {
+            HPEN pen = NtGdiCreatePen( PS_SOLID, 1, win10_separator, NULL );
+
+            oldPen = NtGdiSelectPen( hdc, pen );
+            NtGdiMoveTo( hdc, rc.left, rc.top, NULL );
+            NtGdiLineTo( hdc, rc.right, rc.top );
+            NtGdiSelectPen( hdc, oldPen );
+            NtGdiDeleteObjectApp( pen );
+        }
+        else if (flat_menu)
         {
             oldPen = NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_BTNSHADOW ));
             NtGdiMoveTo( hdc, rc.left, rc.top, NULL );

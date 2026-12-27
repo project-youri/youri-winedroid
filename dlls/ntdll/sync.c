@@ -838,6 +838,32 @@ struct futex_queue
 
 static struct futex_queue futex_queues[256];
 
+/* Waiters take their queue entry from here rather than from their stack. A thread terminated inside
+ * RtlWaitOnAddress() leaves its entry queued, and its stack is freed with it, so a later wake on that queue
+ * would fault while holding the spinlock. An entry here stays readable; the wake removes it and alerting the
+ * dead thread's id does nothing. Its slot is lost, which is why running out falls back to the stack. */
+static struct futex_entry futex_entries[4096];
+
+static struct futex_entry *get_futex_entry( struct futex_entry *fallback )
+{
+    DWORD tid = GetCurrentThreadId();
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(futex_entries); i++)
+    {
+        struct futex_entry *entry = &futex_entries[((tid >> 2) + i) % ARRAY_SIZE(futex_entries)];
+
+        if (!InterlockedCompareExchange( (LONG *)&entry->tid, tid, 0 )) return entry;
+    }
+    fallback->tid = tid;
+    return fallback;
+}
+
+static void put_futex_entry( struct futex_entry *entry )
+{
+    InterlockedExchange( (LONG *)&entry->tid, 0 );
+}
+
 static struct futex_queue *get_futex_queue( const void *addr )
 {
     ULONG_PTR val = (ULONG_PTR)addr;
@@ -873,6 +899,45 @@ static BOOL compare_addr( const void *addr, const void *cmp, SIZE_T size )
     return FALSE;
 }
 
+#ifdef __i386__
+static NTSTATUS wait_for_wake( struct futex_entry *entry, const LARGE_INTEGER *timeout )
+{
+    LARGE_INTEGER end, step, now;
+    LONGLONG slice = 160000;
+    NTSTATUS ret;
+
+    if (timeout && timeout->QuadPart != MAXLONGLONG)
+    {
+        end = *timeout;
+        if (end.QuadPart < 0)
+        {
+            NtQuerySystemTime( &now );
+            end.QuadPart = now.QuadPart - end.QuadPart;
+        }
+    }
+    else timeout = NULL;
+
+    for (;;)
+    {
+        step.QuadPart = -slice;
+        if (timeout)
+        {
+            NtQuerySystemTime( &now );
+            if (end.QuadPart - now.QuadPart <= slice) step = end;
+        }
+        if ((ret = NtWaitForAlertByThreadId( NULL, &step )) != STATUS_TIMEOUT) return ret;
+        if (!ReadPointerAcquire( (void * volatile *)&entry->addr ))
+        {
+            step.QuadPart = -20000;
+            NtWaitForAlertByThreadId( NULL, &step );
+            return STATUS_ALERTED;
+        }
+        if (timeout && step.QuadPart == end.QuadPart) return STATUS_TIMEOUT;
+        if (slice < 2560000) slice *= 2;
+    }
+}
+#endif
+
 /***********************************************************************
  *           RtlWaitOnAddress   (NTDLL.@)
  */
@@ -880,7 +945,7 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
                                   const LARGE_INTEGER *timeout )
 {
     struct futex_queue *queue = get_futex_queue( addr );
-    struct futex_entry entry;
+    struct futex_entry stack_entry, *entry;
     NTSTATUS ret;
 
     TRACE("addr %p cmp %p size %#Ix timeout %s\n", addr, cmp, size, debugstr_timeout( timeout ));
@@ -888,8 +953,8 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
     if (size != 1 && size != 2 && size != 4 && size != 8)
         return STATUS_INVALID_PARAMETER;
 
-    entry.addr = addr;
-    entry.tid = GetCurrentThreadId();
+    entry = get_futex_entry( &stack_entry );
+    entry->addr = addr;
 
     spin_lock( &queue->lock );
 
@@ -898,25 +963,32 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
     if (!compare_addr( addr, cmp, size ))
     {
         spin_unlock( &queue->lock );
+        put_futex_entry( entry );
         return STATUS_SUCCESS;
     }
 
     if (!queue->queue.next)
         list_init( &queue->queue );
-    list_add_tail( &queue->queue, &entry.entry );
+    list_add_tail( &queue->queue, &entry->entry );
 
     spin_unlock( &queue->lock );
 
+#ifdef __i386__
+    ret = wait_for_wake( entry, timeout );
+#else
     ret = NtWaitForAlertByThreadId( NULL, timeout );
+#endif
 
     /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
-    if (entry.addr)
+    if (entry->addr)
     {
         spin_lock( &queue->lock );
-        if (entry.addr)
-            list_remove( &entry.entry );
+        if (entry->addr)
+            list_remove( &entry->entry );
         spin_unlock( &queue->lock );
     }
+
+    put_futex_entry( entry );
 
     TRACE("returning %#lx\n", ret);
 

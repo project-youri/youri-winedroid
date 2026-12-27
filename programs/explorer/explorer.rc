@@ -35,6 +35,112 @@ STRINGTABLE
     IDS_EXIT_LABEL      "E&xit desktop"
     IDS_EXIT_PROMPT     "Are you sure you want to close all programs and exit the virtual desktop?"
     IDS_DESKTOP_TITLE   "Wine Desktop"
+    IDS_TASKBAR_LOCK    "&Lock the Taskbar"
+    IDS_TASKBAR_SIZE    "Taskbar &Size"
+    IDS_TASKBAR_ROWS1   "&Single Row"
+    IDS_TASKBAR_ROWS2   "&Double Row"
+    IDS_TASKBAR_ROWS3   "&Triple Row"
+    IDS_TASK_MANAGER    "Tas&k Manager"
+    IDS_XP_ALL_PROGRAMS "All &Programs"
+    IDS_XP_FILE_MANAGER "File Manager"
+    IDS_XP_COMMAND_PROMPT "Command Prompt"
+    IDS_XP_MY_DOCUMENTS "My Documents"
+    IDS_XP_MY_PICTURES  "My Pictures"
+    IDS_XP_MY_MUSIC     "My Music"
+    IDS_XP_MY_COMPUTER  "My Computer"
+    IDS_XP_CONTROL_PANEL "Control Panel"
+    IDS_XP_WINECFG      "Wine Configuration"
+    IDS_XP_TURN_OFF     "T&urn Off Computer"
+    IDS_DP_STYLE_XP     "Windows XP style"
+    IDS_DP_STYLE_CLASSIC "Windows Classic style"
+    IDS_DP_SCHEME_BLUE  "Default (blue)"
+    IDS_DP_SCHEME_OLIVE "Olive Green"
+    IDS_DP_SCHEME_SILVER "Silver"
+    IDS_DESKTOP_REFRESH "R&efresh"
+    IDS_DESKTOP_PROPERTIES "Display P&roperties"
+    IDS_DESKTOP_OPEN "&Open"
+    IDS_MP_FILES "%u files"
+    IDS_MP_ALL_TYPE "All of type %s"
+    IDS_MP_MULTIPLE_TYPES "Multiple types"
+    IDS_MP_ALL_IN "All in %s"
+    IDS_MP_VARIOUS_FOLDERS "Various folders"
+    IDS_MP_SIZE "%s (%s bytes)"
+    IDS_DP_STYLE_WIN10  "Windows 10 style"
+    IDS_DP_FRAMES_XP    "XP style title bars and window &frames"
+    IDS_DP_FRAMES_WIN10 "Windows 10 style title bars and window &frames"
+    IDS_DP_CONTROLS_XP  "XP style b&uttons and controls"
+    IDS_DP_CONTROLS_WIN10 "Windows 10 style b&uttons and controls"
+    IDS_DP_WALLPAPER_XP "Wine XP desktop &background (follows the light or dark theme)"
+    IDS_DP_WALLPAPER_WIN10 "Wine Windows 10 desktop &background"
+    IDS_W10_DOCUMENTS   "Documents"
+    IDS_W10_PICTURES    "Pictures"
+    IDS_W10_SETTINGS    "Settings"
+    IDS_W10_POWER       "Power"
+    IDS_W10_SHUT_DOWN   "Shut down"
+    IDS_W10_WINE_SYSTEM "Wine System"
+    IDS_W10_START       "START"
+    IDS_W10_RUN         "Run"
+    IDS_W10_TILES_WINE  "Wine"
+    IDS_W10_TILES_DESKTOP "Desktop"
+    IDS_DP_SCHEME_LABEL "&Color scheme:"
+    IDS_DP_ACCENT_LABEL "&Accent color:"
+}
+
+IDD_DISPLAY_PROPERTIES DIALOGEX 0, 0, 262, 286
+STYLE DS_MODALFRAME | DS_CENTER | DS_SHELLFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Display Properties"
+FONT 8, "MS Shell Dlg"
+{
+    CONTROL         "", IDC_DP_PREVIEW, "Static", SS_OWNERDRAW, 7, 7, 248, 62
+    GROUPBOX        "Theme", -1, 7, 75, 248, 104
+    LTEXT           "&Windows and buttons:", -1, 14, 90, 90, 10
+    COMBOBOX        IDC_DP_STYLE, 108, 88, 140, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "&Color scheme:", IDC_DP_SCHEME_LABEL, 14, 110, 90, 10
+    COMBOBOX        IDC_DP_SCHEME, 108, 108, 140, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    CONTROL         "", IDC_DP_ACCENT, "Button", BS_OWNERDRAW | WS_TABSTOP | NOT WS_VISIBLE, 108, 107, 60, 15
+    AUTOCHECKBOX    "XP style title bars and window &frames", IDC_DP_FRAMES, 14, 129, 230, 10
+    AUTOCHECKBOX    "XP style b&uttons and controls", IDC_DP_CONTROLS, 14, 145, 230, 10
+    AUTOCHECKBOX    "&Dark title bars", IDC_DP_DARK, 14, 145, 230, 10, NOT WS_VISIBLE
+    AUTOCHECKBOX    "Wine XP desktop &background (follows the light or dark theme)", IDC_DP_WALLPAPER, 14, 161, 236, 10
+    GROUPBOX        "Taskbar", -1, 7, 185, 248, 72
+    LTEXT           "Taskbar &size:", -1, 14, 200, 90, 10
+    COMBOBOX        IDC_DP_ROWS, 108, 198, 140, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    AUTOCHECKBOX    "&Lock the taskbar", IDC_DP_LOCK, 14, 221, 140, 10
+    AUTOCHECKBOX    "Show the cloc&k", IDC_DP_CLOCK, 14, 238, 140, 10
+    DEFPUSHBUTTON   "OK", IDOK, 91, 265, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 147, 265, 50, 14
+    PUSHBUTTON      "&Apply", IDC_DP_APPLY, 203, 265, 50, 14
+}
+
+IDD_ACCENT_COLORS DIALOGEX 0, 0, 176, 146
+STYLE DS_MODALFRAME | DS_CENTER | DS_SHELLFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Accent color"
+FONT 8, "MS Shell Dlg"
+{
+    CONTROL         "", IDC_AC_GRID, "Static", SS_OWNERDRAW, 8, 8, 160, 112
+    DEFPUSHBUTTON   "OK", IDOK, 62, 126, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 118, 126, 50, 14
+}
+
+IDD_MULTI_PROPERTIES DIALOGEX 0, 0, 240, 135
+STYLE DS_SHELLFONT | WS_CHILD | WS_CAPTION
+CAPTION "General"
+FONT 8, "MS Shell Dlg"
+{
+    ICON            "", IDC_MP_ICON, 10, 5, 32, 32
+    LTEXT           "", IDC_MP_COUNT, 70, 12, 160, 10
+    LTEXT           "", -1, 5, 30, 230, 1, SS_ETCHEDHORZ
+    LTEXT           "Type:", -1, 10, 35, 60, 10
+    EDITTEXT        IDC_MP_TYPE, 70, 35, 160, 10, ES_READONLY | NOT WS_BORDER | NOT WS_TABSTOP
+    LTEXT           "Location:", -1, 10, 50, 60, 10
+    EDITTEXT        IDC_MP_LOCATION, 70, 50, 160, 10, ES_READONLY | ES_AUTOHSCROLL | NOT WS_BORDER | NOT WS_TABSTOP
+    LTEXT           "Size:", -1, 10, 65, 60, 10
+    EDITTEXT        IDC_MP_SIZE, 70, 65, 160, 10, ES_READONLY | NOT WS_BORDER | NOT WS_TABSTOP
+    LTEXT           "", -1, 5, 80, 230, 1, SS_ETCHEDHORZ
+    LTEXT           "Attributes:", -1, 10, 85, 60, 10
+    AUTO3STATE      "&Read Only", IDC_MP_READONLY, 70, 85, 70, 10
+    AUTO3STATE      "H&idden", IDC_MP_HIDDEN, 70, 100, 70, 10
+    AUTO3STATE      "&Archive", IDC_MP_ARCHIVE, 70, 115, 70, 10
 }
 
 LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
@@ -47,3 +153,13 @@ LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 
 /* @makedep: explorer.manifest */
 1 RT_MANIFEST explorer.manifest
+
+/* @makedep: wine.ico */
+IDI_WINE_LOGO ICON wine.ico
+
+/* Wine XP desktop background: the emblem, centered on the line between the two colors */
+/* @makedep: wallpaper_light.bmp */
+IDB_WALLPAPER_LIGHT BITMAP wallpaper_light.bmp
+
+/* @makedep: wallpaper_dark.bmp */
+IDB_WALLPAPER_DARK BITMAP wallpaper_dark.bmp

@@ -67,6 +67,11 @@
 
 #include "fsync.h"
 
+#ifdef __ANDROID__
+#include "../android/ntsync_android/ntsync_wine_glue.h"
+extern int ntsync_userspace_active(void);  /* inproc_sync.c */
+#endif
+
 /* process object */
 
 static struct list process_list = LIST_INIT(process_list);
@@ -822,6 +827,11 @@ static void process_destroy( struct object *obj )
     if (process->token) release_object( process->token );
     if (process->sync) release_object( process->sync );
     if (do_fsync()) fsync_cleanup_process_shm_indices( process->id );
+#ifdef __ANDROID__
+    /* userspace ntsync has no fd-close-on-death hook: reclaim objects whose
+     * creator process is gone (only ever when WINENTSYNC=1 selected it) */
+    if (ntsync_userspace_active()) ntsync_sweep_dead();
+#endif
     list_remove( &process->rawinput_entry );
     free( process->rawinput_devices );
     free( process->dir_cache );
