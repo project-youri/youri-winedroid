@@ -50,5 +50,5 @@ else FT=--without-freetype; fi
 "$SRC/configure" --host=$TRIPLE --with-wine-tools="$TOOLS" $WIN --disable-tests \
   --without-x --without-wayland $FT --with-mingw $EXTRA \
   host_alias=$TRIPLE CC=${TRIPLE}${API}-clang CXX=${TRIPLE}${API}-clang++
-make -j"$(nproc)" "$@"
+make -k -j"$(nproc)" "$@"   # -k: report every error in one run
 [ -n "$CCBIN" ] && ccache -s || true

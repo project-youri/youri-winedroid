@@ -82,6 +82,7 @@
 #include "ddk/wdm.h"
 
 #include "fsync.h"
+#include "esync.h"
 
 #ifdef __ANDROID__
 #include "../../../android/ntsync_android/ntsync_wine_glue.h"
