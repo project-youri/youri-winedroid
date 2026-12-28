@@ -24,6 +24,9 @@
 #pragma makedep unix
 #endif
 
+
+/* On Android the Unix side is android/wg-mediacodec (MediaCodec), not GStreamer. */
+#ifndef __ANDROID__
 #include "config.h"
 
 #include <assert.h>
@@ -2741,3 +2744,5 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
 C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_wg_funcs_count);
 
 #endif  /* _WIN64 */
+
+#endif /* __ANDROID__ */

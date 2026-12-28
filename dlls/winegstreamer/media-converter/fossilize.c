@@ -32,6 +32,9 @@
 #pragma makedep unix
 #endif
 
+
+/* On Android the Unix side is android/wg-mediacodec (MediaCodec), not GStreamer. */
+#ifndef __ANDROID__
 #include "config.h"
 
 #include "media-converter.h"
@@ -763,3 +766,5 @@ int fozdb_discard_entries(struct fozdb *db, struct rb_tree *to_discard)
 
     return fozdb_prepare(db);
 }
+
+#endif /* __ANDROID__ */

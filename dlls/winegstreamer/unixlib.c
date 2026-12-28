@@ -22,6 +22,9 @@
 #pragma makedep unix
 #endif
 
+
+/* On Android the Unix side is android/wg-mediacodec (MediaCodec), not GStreamer. */
+#ifndef __ANDROID__
 #include "config.h"
 
 #include <assert.h>
@@ -377,3 +380,5 @@ void set_max_threads(GstElement *element)
         g_object_set(element, "max-threads", max_threads, NULL);
     }
 }
+
+#endif /* __ANDROID__ */

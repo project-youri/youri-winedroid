@@ -22,6 +22,9 @@
 #pragma makedep unix
 #endif
 
+
+/* On Android the Unix side is android/wg-mediacodec (MediaCodec), not GStreamer. */
+#ifndef __ANDROID__
 #include "config.h"
 
 #include <assert.h>
@@ -318,3 +321,5 @@ void wg_allocator_release_sample(GstAllocator *gst_allocator, struct wg_sample *
         GST_ERROR("Couldn't find memory for sample %p", sample);
     pthread_mutex_unlock(&allocator->mutex);
 }
+
+#endif /* __ANDROID__ */

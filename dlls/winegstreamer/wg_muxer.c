@@ -43,6 +43,9 @@
 #pragma makedep unix
 #endif
 
+
+/* On Android the Unix side is android/wg-mediacodec (MediaCodec), not GStreamer. */
+#ifndef __ANDROID__
 #include <stdio.h>
 
 #include "ntstatus.h"
@@ -558,3 +561,5 @@ NTSTATUS wg_muxer_finalize(void *args)
 
     return STATUS_SUCCESS;
 }
+
+#endif /* __ANDROID__ */

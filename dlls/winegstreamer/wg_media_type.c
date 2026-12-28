@@ -20,6 +20,9 @@
 #pragma makedep unix
 #endif
 
+
+/* On Android the Unix side is android/wg-mediacodec (MediaCodec), not GStreamer. */
+#ifndef __ANDROID__
 #include "config.h"
 
 #include <stdarg.h>
@@ -941,3 +944,5 @@ NTSTATUS caps_to_media_type(GstCaps *caps, struct wg_media_type *media_type, UIN
 
     return STATUS_SUCCESS;
 }
+
+#endif /* __ANDROID__ */

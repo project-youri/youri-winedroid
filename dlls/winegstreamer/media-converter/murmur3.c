@@ -20,6 +20,9 @@
 #pragma makedep unix
 #endif
 
+
+/* On Android the Unix side is android/wg-mediacodec (MediaCodec), not GStreamer. */
+#ifndef __ANDROID__
 #include "config.h"
 #include "media-converter.h"
 
@@ -370,3 +373,5 @@ bool murmur3_x86_128(void *data_src, data_read_callback read_callback, uint32_t 
     murmur3_x86_128_state_init(&state, seed);
     return murmur3_x86_128_full(data_src, read_callback, &state, out);
 }
+
+#endif /* __ANDROID__ */

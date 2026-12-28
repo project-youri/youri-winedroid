@@ -20,6 +20,9 @@
 #pragma makedep unix
 #endif
 
+
+/* On Android the Unix side is android/wg-mediacodec (MediaCodec), not GStreamer. */
+#ifndef __ANDROID__
 #include "media-converter.h"
 
 GST_DEBUG_CATEGORY_EXTERN(media_converter_debug);
@@ -146,3 +149,5 @@ static void audio_conv_bin_init(AudioConvBin *bin)
             "caps_setter %"GST_PTR_FORMAT", sink_pad %"GST_PTR_FORMAT", src_pad %"GST_PTR_FORMAT".",
             bin, bin->audio_conv, bin->opus_dec, bin->caps_setter, bin->sink_pad, bin->src_pad);
 }
+
+#endif /* __ANDROID__ */

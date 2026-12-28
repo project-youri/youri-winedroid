@@ -48,7 +48,13 @@ else FT=--without-freetype; fi
 # flex/bison are only needed to regenerate parsers; generated ones ship in the tree
 [ -n "$wine_cv_recent_flex" ] || export wine_cv_recent_flex=yes
 "$SRC/configure" --host=$TRIPLE --with-wine-tools="$TOOLS" $WIN --disable-tests \
-  --without-x --without-wayland $FT --with-mingw $EXTRA \
+  --without-x --without-wayland --without-gstreamer --enable-winegstreamer $FT --with-mingw $EXTRA \
   host_alias=$TRIPLE CC=${TRIPLE}${API}-clang CXX=${TRIPLE}${API}-clang++
 make -k -j"$(nproc)" "$@"   # -k: report every error in one run
+# winegstreamer's Unix side: H.264/AAC through MediaCodec, written in Rust.
+( cd "$SRC/android/wg-mediacodec" && rustup target add "$TRIPLE" && \
+  env "CARGO_TARGET_$(echo "$TRIPLE" | tr 'a-z-' 'A-Z_')_LINKER=$NDK/${TRIPLE}${API}-clang" AR="$NDK/llvm-ar" \
+      cargo build --release --locked --target "$TRIPLE" --target-dir "$OUT/wg-mediacodec" )
+mkdir -p dlls/winegstreamer
+cp "$OUT/wg-mediacodec/$TRIPLE/release/libwinegstreamer.so" dlls/winegstreamer/winegstreamer.so
 [ -n "$CCBIN" ] && ccache -s || true

@@ -122,6 +122,9 @@
 #pragma makedep unix
 #endif
 
+
+/* On Android the Unix side is android/wg-mediacodec (MediaCodec), not GStreamer. */
+#ifndef __ANDROID__
 #include "media-converter.h"
 
 #include <gst/audio/audio.h>
@@ -1092,3 +1095,5 @@ static void audio_conv_init(AudioConv *conv)
     pthread_mutex_init(&conv->state_mutex, NULL);
     conv->state = NULL;
 }
+
+#endif /* __ANDROID__ */

@@ -20,6 +20,9 @@
 #pragma makedep unix
 #endif
 
+
+/* On Android the Unix side is android/wg-mediacodec (MediaCodec), not GStreamer. */
+#ifndef __ANDROID__
 #include "media-converter.h"
 
 GST_DEBUG_CATEGORY_EXTERN(media_converter_debug);
@@ -248,3 +251,5 @@ static void proton_demuxer_init(ProtonDemuxer *bin)
     GST_INFO("Initialized ProtonDemuxer %"GST_PTR_FORMAT": video_conv %"GST_PTR_FORMAT", demuxer %"GST_PTR_FORMAT", "
             "sink_pad %"GST_PTR_FORMAT".", bin, bin->video_conv, bin->demuxer, bin->sink_pad);
 }
+
+#endif /* __ANDROID__ */

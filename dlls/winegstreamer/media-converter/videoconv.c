@@ -58,6 +58,9 @@
 #pragma makedep unix
 #endif
 
+
+/* On Android the Unix side is android/wg-mediacodec (MediaCodec), not GStreamer. */
+#ifndef __ANDROID__
 #include "media-converter.h"
 #include <gst/base/gstadapter.h>
 
@@ -1392,3 +1395,5 @@ done:
 
     return ret;
 }
+
+#endif /* __ANDROID__ */

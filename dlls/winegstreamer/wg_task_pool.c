@@ -22,6 +22,9 @@
 #pragma makedep unix
 #endif
 
+
+/* On Android the Unix side is android/wg-mediacodec (MediaCodec), not GStreamer. */
+#ifndef __ANDROID__
 #include "config.h"
 
 #include <assert.h>
@@ -96,3 +99,5 @@ GstTaskPool *wg_task_pool_new(void)
 {
     return g_object_new(wg_task_pool_get_type(), NULL);
 }
+
+#endif /* __ANDROID__ */

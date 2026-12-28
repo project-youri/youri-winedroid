@@ -22,6 +22,9 @@
 #pragma makedep unix
 #endif
 
+
+/* On Android the Unix side is android/wg-mediacodec (MediaCodec), not GStreamer. */
+#ifndef __ANDROID__
 #include "config.h"
 
 #include <assert.h>
@@ -1785,3 +1788,5 @@ static void wg_stepper_init(WgStepper *stepper)
 
     GST_DEBUG("Created new stepper element %"GST_PTR_FORMAT, stepper);
 }
+
+#endif /* __ANDROID__ */

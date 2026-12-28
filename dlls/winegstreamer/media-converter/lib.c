@@ -21,6 +21,9 @@
 #pragma makedep unix
 #endif
 
+
+/* On Android the Unix side is android/wg-mediacodec (MediaCodec), not GStreamer. */
+#ifndef __ANDROID__
 #include "config.h"
 #include "media-converter.h"
 
@@ -504,3 +507,5 @@ bool media_converter_init(void)
 }
 
 #endif /* _WINEDMO */
+
+#endif /* __ANDROID__ */
