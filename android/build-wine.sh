@@ -57,4 +57,10 @@ make -k -j"$(nproc)" "$@"   # -k: report every error in one run
       cargo build --release --locked --target "$TRIPLE" --target-dir "$OUT/wg-mediacodec" )
 mkdir -p dlls/winegstreamer
 cp "$OUT/wg-mediacodec/$TRIPLE/release/libwinegstreamer.so" dlls/winegstreamer/winegstreamer.so
+# wineaaudio's Unix side, on AAudio, written in Rust; it takes the Nt* calls from the ntdll.so built above.
+( cd "$SRC/android/wineaaudio" && rustup target add "$TRIPLE" && \
+  env "CARGO_TARGET_$(echo "$TRIPLE" | tr 'a-z-' 'A-Z_')_LINKER=$NDK/${TRIPLE}${API}-clang" AR="$NDK/llvm-ar" \
+      NTDLL_DIR="$OUT/dlls/ntdll" cargo build --release --locked --target "$TRIPLE" --target-dir "$OUT/wineaaudio" )
+mkdir -p dlls/wineaaudio.drv
+cp "$OUT/wineaaudio/$TRIPLE/release/libwineaaudio.so" dlls/wineaaudio.drv/wineaaudio.so
 [ -n "$CCBIN" ] && ccache -s || true

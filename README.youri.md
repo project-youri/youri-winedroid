@@ -16,3 +16,9 @@ Host API for the app: `android/HOST_API.md`. `UPSTREAM` is the upstream tag the 
 
 `android/wg-mediacodec` is the Unix side of `winegstreamer` on Android: H.264 and AAC through the phone's MediaCodec,
 written in Rust. It serves 64-bit programs; parsers, muxers and 32-bit callers are not covered.
+
+## Audio
+
+`android/wineaaudio` is the Unix side of `wineaaudio.drv`: WASAPI shared mode on AAudio, written in Rust without the
+standard library. 32-bit and 64-bit programs share the same code. MIDI and loopback capture are not implemented.
+`cargo test` there runs it against a fake device.
