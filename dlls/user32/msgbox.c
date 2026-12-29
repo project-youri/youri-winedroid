@@ -117,7 +117,12 @@ static void MSGBOX_OnInit(HWND hwnd, LPMSGBOXPARAMSW lpmb)
     else if (lpmb->dwStyle & MB_TOPMOST)
         NtUserSetWindowPos( hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
 
-    TRACE_(msgbox)("%s\n", debugstr_w(lpszText));
+    {
+        /* printed by default: often the only record of why a program stopped */
+        WCHAR caption[128] = {0};
+        GetWindowTextW( hwnd, caption, ARRAY_SIZE(caption) );
+        ERR_(msgbox)( "message box %s: %s\n", debugstr_w(caption), debugstr_w(lpszText) );
+    }
     SetWindowTextW(GetDlgItem(hwnd, MSGBOX_IDTEXT), lpszText);
 
     /* Remove not selected buttons and assign the WS_GROUP style to the first button */
