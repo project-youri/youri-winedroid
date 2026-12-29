@@ -70,6 +70,8 @@ pub struct Transform {
     broken: bool,
     pending: VecDeque<Input>,
     frames: VecDeque<Frame>,
+    /// the buffer of the last picture read, for the next one: a new block of megabytes per picture is costly
+    spare: Vec<u8>,
     pcm: VecDeque<u8>,
     pcm_pts: i64,
     times: VecDeque<(i64, i64, u64)>,
@@ -99,7 +101,7 @@ fn get_int(format: *mut AMediaFormat, name: &str, fallback: i32) -> i32 {
 impl Transform {
     pub fn new(kind: Kind, attrs: Attrs, config: Vec<u8>) -> Transform {
         Transform {
-            kind, attrs, config, codec: None, broken: false, pending: VecDeque::new(), frames: VecDeque::new(),
+            kind, attrs, config, codec: None, broken: false, pending: VecDeque::new(), frames: VecDeque::new(), spare: Vec::new(),
             pcm: VecDeque::new(), pcm_pts: 0, times: VecDeque::new(), picture: Picture::default(),
             draining: false, end_sent: false, ended: false, announced: false,
         }
@@ -307,18 +309,23 @@ impl Transform {
         let (pts, duration) = found.map_or((us * 10, 0), |t| (t.1, t.2));
         let p = &self.picture;
         match &self.kind {
-            Kind::Video { .. } => self.frames.push_back(Frame {
-                data: data.to_vec(),
-                stride: p.stride,
-                slice_height: p.slice_height,
-                left: p.left,
-                top: p.top,
-                width: p.width,
-                height: p.height,
-                planar: p.color == 19,
-                pts,
-                duration,
-            }),
+            Kind::Video { .. } => {
+                let mut buffer = core::mem::take(&mut self.spare);
+                buffer.clear();
+                buffer.extend_from_slice(data);
+                self.frames.push_back(Frame {
+                    data: buffer,
+                    stride: p.stride,
+                    slice_height: p.slice_height,
+                    left: p.left,
+                    top: p.top,
+                    width: p.width,
+                    height: p.height,
+                    planar: p.color == 19,
+                    pts,
+                    duration,
+                });
+            }
             Kind::Audio { output, .. } => {
                 if self.pcm.is_empty() {
                     self.pcm_pts = pts;
@@ -355,7 +362,9 @@ impl Transform {
                 sample.pts = frame.pts;
                 sample.duration = frame.duration;
                 sample.flags |= HAS_PTS | preserve | if frame.duration != 0 { HAS_DURATION } else { 0 };
-                self.frames.pop_front();
+                if let Some(done) = self.frames.pop_front() {
+                    self.spare = done.data;
+                }
                 if !self.announced {
                     self.announced = true;
                     log!("first picture delivered, {pitch}x{height}");

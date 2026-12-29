@@ -41,22 +41,9 @@ pub struct Frame {
 }
 
 impl Frame {
-    fn luma(&self, x: usize, row: usize) -> usize {
-        (self.top + row) * self.stride + self.left + x
-    }
-
-    /// The two chroma samples of chroma column `x`, row `row`.
-    fn chroma(&self, x: usize, row: usize) -> (u8, u8) {
-        let base = self.stride * self.slice_height;
-        let at = |i: usize| self.data.get(i).copied().unwrap_or(128);
-        if self.planar {
-            let stride = self.stride / 2;
-            let index = (self.top / 2 + row) * stride + self.left / 2 + x;
-            (at(base + index), at(base + stride * (self.slice_height / 2) + index))
-        } else {
-            let index = base + (self.top / 2 + row) * self.stride + (self.left / 2) * 2 + x * 2;
-            (at(index), at(index + 1))
-        }
+    /// The picture's data from `at` on; empty when the codec handed out less than it described.
+    fn rest(&self, at: usize) -> &[u8] {
+        self.data.get(at..).unwrap_or(&[])
     }
 
     /// Bytes needed for `height` rows at `pitch`.
@@ -64,38 +51,82 @@ impl Frame {
         pitch * height + pitch * (height / 2)
     }
 
-    /// Writes the picture to `out`, `pitch` bytes per luma row. `out` is at least `output_size` long.
+    /// Writes the picture to `out`, `pitch` bytes per luma row. `out` is `output_size` long.
+    /// Whole rows are copied, and only what the picture does not cover is filled.
     pub fn write(&self, out: &mut [u8], pitch: usize, height: usize, layout: Layout) {
-        let width = self.width.min(pitch);
-        let rows = self.height.min(height);
-        out[..pitch * height].fill(16);
-        out[pitch * height..].fill(128);
-        for row in 0..rows {
-            let from = self.luma(0, row);
-            if let Some(line) = self.data.get(from..from + width) {
-                out[row * pitch..row * pitch + width].copy_from_slice(line);
-            }
+        let (width, rows) = (self.width.min(pitch), self.height.min(height));
+        let (luma, chroma) = out.split_at_mut(pitch * height);
+        for (row, line) in luma.chunks_exact_mut(pitch).enumerate() {
+            let start = (self.top + row) * self.stride + self.left;
+            let from = if row < rows { self.data.get(start..start + width) } else { None };
+            copy_row(line, from.unwrap_or(&[]), 16);
         }
-        let chroma = &mut out[pitch * height..];
-        for row in 0..rows / 2 {
-            for x in 0..width / 2 {
-                let (u, v) = self.chroma(x, row);
-                match layout {
-                    Layout::Nv12 => {
-                        chroma[row * pitch + x * 2] = u;
-                        chroma[row * pitch + x * 2 + 1] = v;
+
+        let (columns, rows) = (width / 2, rows / 2);
+        let base = self.stride * self.slice_height;
+        // the source rows of chroma row `row`: interleaved pairs, or one plane each
+        let pairs = |row: usize| {
+            let from = self.rest(base + (self.top / 2 + row) * self.stride + (self.left / 2) * 2);
+            &from[..from.len().min(columns * 2)]
+        };
+        let plane = |row: usize, second: bool| {
+            let stride = self.stride / 2;
+            let skip = if second { stride * (self.slice_height / 2) } else { 0 };
+            let from = self.rest(base + skip + (self.top / 2 + row) * stride + self.left / 2);
+            &from[..from.len().min(columns)]
+        };
+
+        if layout == Layout::Nv12 {
+            for (row, line) in chroma.chunks_exact_mut(pitch).enumerate() {
+                if row >= rows {
+                    line.fill(128);
+                } else if !self.planar {
+                    copy_row(line, pairs(row), 128);
+                } else {
+                    let (u, v) = (plane(row, false), plane(row, true));
+                    line.fill(128);
+                    for (i, pair) in line[..columns * 2].chunks_exact_mut(2).enumerate() {
+                        pair[0] = u.get(i).copied().unwrap_or(128);
+                        pair[1] = v.get(i).copied().unwrap_or(128);
                     }
-                    Layout::I420 | Layout::Yv12 => {
-                        let half = pitch / 2;
-                        let second = half * (height / 2);
-                        let (first, other) = if layout == Layout::I420 { (u, v) } else { (v, u) };
-                        chroma[row * half + x] = first;
-                        chroma[second + row * half + x] = other;
-                    }
+                }
+            }
+            return;
+        }
+
+        let half = pitch / 2;
+        chroma.fill(128);
+        if half == 0 {
+            return;
+        }
+        let (first, second) = chroma.split_at_mut(half * (height / 2));
+        let (u_out, v_out) = if layout == Layout::I420 {
+            (first, &mut second[..half * (height / 2)])
+        } else {
+            (&mut second[..half * (height / 2)], first)
+        };
+        for (row, (u, v)) in u_out.chunks_exact_mut(half).zip(v_out.chunks_exact_mut(half)).take(rows).enumerate() {
+            if self.planar {
+                copy_row(u, plane(row, false), 128);
+                copy_row(v, plane(row, true), 128);
+            } else {
+                let from = pairs(row);
+                for ((u, v), pair) in u.iter_mut().zip(v.iter_mut()).zip(from.chunks_exact(2)) {
+                    (*u, *v) = (pair[0], pair[1]);
+                }
+                if from.len() % 2 != 0 {
+                    u[from.len() / 2] = from[from.len() - 1];
                 }
             }
         }
     }
+}
+
+/// Copies what fits of `from` to the start of `to` and fills the rest with `pad`.
+fn copy_row(to: &mut [u8], from: &[u8], pad: u8) {
+    let n = to.len().min(from.len());
+    to[..n].copy_from_slice(&from[..n]);
+    to[n..].fill(pad);
 }
 
 #[cfg(test)]
@@ -126,6 +157,18 @@ mod tests {
             frame(planar).write(&mut out, 4, 2, Layout::Yv12);
             assert_eq!(&out[8..], [20, 21, 10, 11]);
         }
+    }
+
+    #[test]
+    fn padding_around_the_picture_and_data_cut_short() {
+        // the output is wider and taller than the picture, and the last chroma row is missing
+        let mut f = frame(false);
+        f.data.truncate(16);
+        let mut out = vec![7; Frame::output_size(6, 4)];
+        f.write(&mut out, 6, 4, Layout::Nv12);
+        assert_eq!(out[..12], [1, 2, 3, 4, 16, 16, 5, 6, 7, 8, 16, 16]);
+        assert!(out[12..24].iter().all(|&v| v == 16));
+        assert!(out[24..].iter().all(|&v| v == 128));
     }
 
     #[test]
