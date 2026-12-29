@@ -2,16 +2,24 @@
 //! Only the transforms are implemented; parsers and muxers report that they are not available.
 //! 32-bit Windows programs get no decoder yet.
 
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+#[macro_use]
+mod runtime;
 mod audio;
 mod ffi;
 mod transform;
 mod video;
 
-use std::ffi::c_void;
-use std::sync::Mutex;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::ffi::c_void;
 
 use audio::Wave;
 use ffi::*;
+use runtime::Mutex;
 use transform::{Kind, Transform};
 use video::{Geometry, Layout};
 
@@ -53,18 +61,18 @@ fn layout_of(subtype: &Guid) -> Option<Layout> {
 /// # Safety
 /// `t` must describe `format_size` readable bytes.
 unsafe fn bytes<'a>(t: &MediaType) -> &'a [u8] {
-    if t.format.is_null() { &[] } else { std::slice::from_raw_parts(t.format, t.format_size as usize) }
+    if t.format.is_null() { &[] } else { core::slice::from_raw_parts(t.format, t.format_size as usize) }
 }
 
 /// # Safety
 /// As for `bytes`.
 unsafe fn video_format(t: &MediaType) -> Option<(VideoFormat, &[u8])> {
     let data = bytes(t);
-    if data.len() < std::mem::size_of::<VideoFormat>() {
+    if data.len() < core::mem::size_of::<VideoFormat>() {
         return None;
     }
-    let format = std::ptr::read_unaligned(data.as_ptr().cast::<VideoFormat>());
-    Some((format, &data[std::mem::size_of::<VideoFormat>()..]))
+    let format = core::ptr::read_unaligned(data.as_ptr().cast::<VideoFormat>());
+    Some((format, &data[core::mem::size_of::<VideoFormat>()..]))
 }
 
 unsafe fn new_transform(p: &CreateParams) -> Option<Transform> {
@@ -105,8 +113,7 @@ unsafe fn new_transform(p: &CreateParams) -> Option<Transform> {
 /// `handle` must come from `transform_create` and not have been destroyed.
 unsafe fn with<R>(handle: u64, f: impl FnOnce(&mut Transform) -> R) -> R {
     let lock = &*(handle as usize as *const Mutex<Transform>);
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    f(&mut guard)
+    lock.with(f)
 }
 
 unsafe extern "C" fn init(_: *mut c_void) -> Status {
@@ -143,7 +150,7 @@ unsafe extern "C" fn transform_get_output_type(args: *mut c_void) -> Status {
             Kind::Video { geometry, fps, subtype, .. } => {
                 let visible = Area { x: 0, y: 0, cx: geometry.visible_width as i32, cy: geometry.visible_height as i32 };
                 let mut format = VideoFormat {
-                    size: std::mem::size_of::<VideoFormat>() as u32,
+                    size: core::mem::size_of::<VideoFormat>() as u32,
                     subtype: *subtype,
                     ..Default::default()
                 };
@@ -156,8 +163,8 @@ unsafe extern "C" fn transform_get_output_type(args: *mut c_void) -> Status {
                 format.info.pan_scan = visible;
                 // SAFETY: a repr(C) value read as bytes
                 let data = unsafe {
-                    std::slice::from_raw_parts((&format as *const VideoFormat).cast::<u8>(),
-                                               std::mem::size_of::<VideoFormat>())
+                    core::slice::from_raw_parts((&format as *const VideoFormat).cast::<u8>(),
+                                               core::mem::size_of::<VideoFormat>())
                 };
                 (VIDEO, data.to_vec())
             }
@@ -170,7 +177,7 @@ unsafe extern "C" fn transform_get_output_type(args: *mut c_void) -> Status {
             return BUFFER_TOO_SMALL;
         }
         // SAFETY: the caller's buffer holds `capacity` bytes
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p.media_type.format, data.len()) };
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), p.media_type.format, data.len()) };
         SUCCESS
     })
 }
@@ -205,7 +212,7 @@ unsafe extern "C" fn transform_push_data(args: *mut c_void) -> Status {
     let data: &[u8] = if sample.data == 0 {
         &[]
     } else {
-        std::slice::from_raw_parts(sample.data as usize as *const u8, sample.size as usize)
+        core::slice::from_raw_parts(sample.data as usize as *const u8, sample.size as usize)
     };
     p.result = with(p.transform, |t| t.push(data, sample));
     SUCCESS
@@ -217,7 +224,7 @@ unsafe extern "C" fn transform_read_data(args: *mut c_void) -> Status {
     let out: &mut [u8] = if sample.data == 0 {
         &mut []
     } else {
-        std::slice::from_raw_parts_mut(sample.data as usize as *mut u8, sample.max_size as usize)
+        core::slice::from_raw_parts_mut(sample.data as usize as *mut u8, sample.max_size as usize)
     };
     match with(p.transform, |t| t.read(out, sample)) {
         Ok(result) => {

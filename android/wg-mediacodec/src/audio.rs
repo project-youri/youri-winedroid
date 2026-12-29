@@ -1,5 +1,8 @@
 //! WAVEFORMATEX reading and writing, and 16-bit PCM conversion.
 
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
 pub const PCM: u16 = 1;
 pub const FLOAT: u16 = 3;
 pub const RAW_AAC: u16 = 0x00ff;
@@ -59,7 +62,7 @@ impl Wave {
 }
 
 /// Appends interleaved 16-bit samples with `channels` channels to `out` in the format of `wave`.
-pub fn convert(input: &[u8], channels: usize, wave: &Wave, out: &mut std::collections::VecDeque<u8>) {
+pub fn convert(input: &[u8], channels: usize, wave: &Wave, out: &mut VecDeque<u8>) {
     let channels = channels.max(1);
     let wanted = usize::from(wave.channels.max(1));
     for frame in input.chunks_exact(channels * 2) {

@@ -1,6 +1,6 @@
 //! The NDK media calls and the parts of winegstreamer's unixlib.h that are used.
 
-use std::ffi::{c_char, c_void};
+use core::ffi::{c_char, c_void};
 
 pub enum AMediaCodec {}
 pub enum AMediaFormat {}
@@ -17,27 +17,33 @@ pub struct BufferInfo {
 extern "C" {
     fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn pthread_once(once: *mut i32, run: extern "C" fn()) -> i32;
 }
 
 /// Codecs answer over binder. An app process has threads listening already; a Wine process has to start one.
 /// Looked up at run time because not every system exports it to apps.
 pub fn start_binder_threads() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
+    static mut ONCE: i32 = 0; // PTHREAD_ONCE_INIT
+    // SAFETY: only pthread_once touches the control variable
+    unsafe { pthread_once(core::ptr::addr_of_mut!(ONCE), find_and_start) };
+}
+
+extern "C" fn find_and_start() {
     // SAFETY: the symbol has the signature `void ABinderProcess_startThreadPool(void)`
-    ONCE.call_once(|| unsafe {
+    unsafe {
         let library = dlopen(c"libbinder_ndk.so".as_ptr(), 2);
         let symbol = if library.is_null() {
-            std::ptr::null_mut()
+            core::ptr::null_mut()
         } else {
             dlsym(library, c"ABinderProcess_startThreadPool".as_ptr())
         };
         if symbol.is_null() {
-            eprintln!("wg-mediacodec: no binder thread pool available");
+            log!("no binder thread pool available");
         } else {
-            let start: unsafe extern "C" fn() = std::mem::transmute(symbol);
+            let start: unsafe extern "C" fn() = core::mem::transmute(symbol);
             start();
         }
-    });
+    }
 }
 
 extern "C" {
@@ -171,6 +177,6 @@ pub struct VideoFormat {
     pub surface: [u32; 3],
 }
 
-const _: () = assert!(std::mem::size_of::<VideoInfo>() == 112);
-const _: () = assert!(std::mem::size_of::<VideoFormat>() == 176);
-const _: () = assert!(std::mem::size_of::<Sample>() == 48);
+const _: () = assert!(core::mem::size_of::<VideoInfo>() == 112);
+const _: () = assert!(core::mem::size_of::<VideoFormat>() == 176);
+const _: () = assert!(core::mem::size_of::<Sample>() == 48);

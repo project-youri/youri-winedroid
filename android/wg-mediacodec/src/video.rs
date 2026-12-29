@@ -1,5 +1,7 @@
 //! Copying a decoded frame into the layout Media Foundation asked for.
 
+use alloc::vec::Vec;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Layout {
     Nv12,
@@ -74,8 +76,7 @@ impl Frame {
                 out[row * pitch..row * pitch + width].copy_from_slice(line);
             }
         }
-        let (luma, chroma) = out.split_at_mut(pitch * height);
-        let _ = luma;
+        let chroma = &mut out[pitch * height..];
         for row in 0..rows / 2 {
             for x in 0..width / 2 {
                 let (u, v) = self.chroma(x, row);

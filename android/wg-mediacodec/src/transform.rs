@@ -1,7 +1,9 @@
 //! One Media Foundation transform on top of one MediaCodec decoder.
 
-use std::collections::VecDeque;
-use std::ffi::{CStr, CString};
+use alloc::collections::VecDeque;
+use alloc::ffi::CString;
+use alloc::vec::Vec;
+use core::ffi::CStr;
 
 use crate::audio::{self, Wave};
 use crate::ffi::*;
@@ -121,7 +123,7 @@ impl Transform {
             let codec = AMediaCodec_createDecoderByType(mime.as_ptr());
             if codec.is_null() {
                 self.broken = true;
-                eprintln!("wg-mediacodec: no decoder for {mime:?}");
+                log!("no decoder for {mime:?}");
                 return false;
             }
             let format = AMediaFormat_new();
@@ -145,7 +147,7 @@ impl Transform {
                     }
                 }
             }
-            let mut status = AMediaCodec_configure(codec, format, std::ptr::null_mut(), std::ptr::null_mut(), 0);
+            let mut status = AMediaCodec_configure(codec, format, core::ptr::null_mut(), core::ptr::null_mut(), 0);
             AMediaFormat_delete(format);
             if status == 0 {
                 status = AMediaCodec_start(codec);
@@ -153,12 +155,12 @@ impl Transform {
             if status != 0 {
                 AMediaCodec_delete(codec);
                 self.broken = true;
-                eprintln!("wg-mediacodec: {mime:?} did not start, error {status}");
+                log!("{mime:?} did not start, error {status}");
                 return false;
             }
             self.codec = Some(Codec(codec));
         }
-        eprintln!("wg-mediacodec: {mime:?} decoder started");
+        log!("{mime:?} decoder started");
         true
     }
 
@@ -174,7 +176,7 @@ impl Transform {
             self.restart();
         }
         if !self.config.is_empty() {
-            let data = std::mem::take(&mut self.config);
+            let data = core::mem::take(&mut self.config);
             self.pending.push_back(Input { data, pts: 0, duration: 0, flags: FLAG_CODEC_CONFIG });
         }
         let pts = if sample.flags & HAS_PTS != 0 { sample.pts } else { 0 };
@@ -207,10 +209,10 @@ impl Transform {
                 let buffer = AMediaCodec_getInputBuffer(codec, index, &mut capacity);
                 let size = if buffer.is_null() { 0 } else { input.data.len().min(capacity) };
                 if size < input.data.len() {
-                    eprintln!("wg-mediacodec: input of {} bytes cut to {size}", input.data.len());
+                    log!("input of {} bytes cut to {size}", input.data.len());
                 }
                 if size > 0 {
-                    std::ptr::copy_nonoverlapping(input.data.as_ptr(), buffer, size);
+                    core::ptr::copy_nonoverlapping(input.data.as_ptr(), buffer, size);
                 }
                 let us = input.pts / 10;
                 if input.flags == 0 {
@@ -250,7 +252,7 @@ impl Transform {
             let rate = get_int(format, "sample-rate", 0);
             AMediaFormat_delete(format);
             let p = &self.picture;
-            eprintln!("wg-mediacodec: output {}x{} stride {} color {} channels {} rate {rate}",
+            log!("output {}x{} stride {} color {} channels {} rate {rate}",
                       p.width, p.height, p.stride, p.color, p.channels);
         }
     }
@@ -275,7 +277,7 @@ impl Transform {
                 BUFFERS_CHANGED => {}
                 TRY_AGAIN => break,
                 i if i < 0 => {
-                    eprintln!("wg-mediacodec: decoder error {i}");
+                    log!("decoder error {i}");
                     break;
                 }
                 i => {
@@ -285,7 +287,7 @@ impl Transform {
                         let buffer = AMediaCodec_getOutputBuffer(codec, i as usize, &mut capacity);
                         let (offset, size) = (info.offset.max(0) as usize, info.size.max(0) as usize);
                         if !buffer.is_null() && size > 0 && offset + size <= capacity {
-                            let data = std::slice::from_raw_parts(buffer.add(offset), size);
+                            let data = core::slice::from_raw_parts(buffer.add(offset), size);
                             self.take_output(data, info.pts_us);
                         }
                         AMediaCodec_releaseOutputBuffer(codec, i as usize, false);
@@ -356,7 +358,7 @@ impl Transform {
                 self.frames.pop_front();
                 if !self.announced {
                     self.announced = true;
-                    eprintln!("wg-mediacodec: first picture delivered, {pitch}x{height}");
+                    log!("first picture delivered, {pitch}x{height}");
                 }
             }
             Kind::Audio { output, .. } => {
